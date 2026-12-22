@@ -29,7 +29,7 @@ from config import DATABASE_URL
 
 is_sqlite = DATABASE_URL.startswith("sqlite")
 connect_args = {"check_same_thread": False} if is_sqlite else {}
-engine = create_engine(DATABASE_URL, connect_args=connect_args, future=True)
+engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True, future=True)
 
 if is_sqlite:
     @event.listens_for(engine, "connect")
