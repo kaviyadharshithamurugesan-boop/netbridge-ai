@@ -1,7 +1,7 @@
 import React from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppProvider } from './context/AppContext';
-import { Layout } from './context/components/Layout';
+import { Layout } from './components/Layout';
 import { HomePage } from './pages/HomePage';
 import { ExplorePage } from './pages/ExplorePage';
 import { RoutePlannerPage } from './pages/network/RoutePlannerPage';

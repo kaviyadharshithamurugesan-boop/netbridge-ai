@@ -18,6 +18,11 @@ def _resolve_database_url() -> str:
         rel = raw[len("sqlite:///./") :]
         abs_path = (BACKEND_DIR / rel).resolve()
         return f"sqlite:///{abs_path.as_posix()}"
+    # Normalize managed PostgreSQL URLs (Render / Heroku / Supabase / Neon) for SQLAlchemy 2.x + psycopg2
+    if raw.startswith("postgres://"):
+        return "postgresql+psycopg2://" + raw[len("postgres://") :]
+    if raw.startswith("postgresql://"):
+        return "postgresql+psycopg2://" + raw[len("postgresql://") :]
     return raw
 
 
