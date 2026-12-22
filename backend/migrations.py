@@ -39,19 +39,23 @@ def run_migrations() -> dict:
     # Ensure schema_migrations + all declared SQLAlchemy tables exist
     Base.metadata.create_all(bind=engine)
 
+    bool_false = "BOOLEAN DEFAULT 0" if is_sqlite else "BOOLEAN DEFAULT FALSE"
+    bool_true = "BOOLEAN DEFAULT 1" if is_sqlite else "BOOLEAN DEFAULT TRUE"
+    ts_type = "DATETIME" if is_sqlite else "TIMESTAMP WITH TIME ZONE"
+
     added_columns: list[str] = []
     # Safely upgrade pre-existing tables from v1
     added_columns += _add_missing_columns(
         "users",
         [
-            ("is_demo_account", "BOOLEAN DEFAULT 0"),
-            ("updated_at", "DATETIME"),
+            ("is_demo_account", bool_false),
+            ("updated_at", ts_type),
         ],
     )
     added_columns += _add_missing_columns(
         "trusted_contacts",
         [
-            ("share_live_location", "BOOLEAN DEFAULT 1"),
+            ("share_live_location", bool_true),
             ("last_ack", "VARCHAR(200)"),
         ],
     )
@@ -60,17 +64,17 @@ def run_migrations() -> dict:
         [
             ("safety_score", "INTEGER DEFAULT 80"),
             ("terrain", "VARCHAR(160) DEFAULT 'Mixed Corridor'"),
-            ("is_alternative", "BOOLEAN DEFAULT 0"),
-            ("is_saved", "BOOLEAN DEFAULT 1"),
+            ("is_alternative", bool_false),
+            ("is_saved", bool_true),
             ("last_travelled", "VARCHAR(64)"),
-            ("is_demo", "BOOLEAN DEFAULT 1"),
+            ("is_demo", bool_true),
         ],
     )
     added_columns += _add_missing_columns(
         "community_measurements",
         [
             ("data_quality", "VARCHAR(48) DEFAULT 'Community Submitted'"),
-            ("is_demo", "BOOLEAN DEFAULT 0"),
+            ("is_demo", bool_false),
         ],
     )
 

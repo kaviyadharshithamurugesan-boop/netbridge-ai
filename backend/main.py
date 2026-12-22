@@ -70,11 +70,15 @@ from seed import DEMO_USER_ID, seed_database
 model = NetworkCoverageModel()
 
 
+def _ensure_model_ready() -> None:
+    if model.model_name == "uninitialized":
+        model.train()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     run_migrations()
     seed_database()
-    model.train()
     yield
 
 
@@ -1488,17 +1492,20 @@ def submit_community_report(req: CommunityReportCreate, db: Session = Depends(ge
 # ---------------------------------------------------------------------------
 @app.get("/api/model/metrics")
 def model_metrics():
+    _ensure_model_ready()
     return model.metrics
 
 
 @app.post("/api/predict/segment")
 def predict_segment(req: PredictRequest):
+    _ensure_model_ready()
     pred = model.predict(SegmentFeatures(**req.model_dump()))
     return asdict(pred)
 
 
 @app.post("/api/predict/compare-operators")
 def compare_operators(req: PredictRequest):
+    _ensure_model_ready()
     return {
         "gps_used": False,
         "is_demo_model": True,

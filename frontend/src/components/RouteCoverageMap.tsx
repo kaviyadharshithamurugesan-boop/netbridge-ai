@@ -1,0 +1,232 @@
+import React, { useEffect, useRef, useState } from 'react';
+import L from 'leaflet';
+import { Layers, WifiOff } from 'lucide-react';
+import { SIGNAL_META } from '../data/mockData';
+import { OperatorName, PlannedRoute } from '../types';
+
+interface RouteCoverageMapProps {
+  route: PlannedRoute;
+  activeSegmentIndex?: number;
+  selectedOperator?: OperatorName | 'Best';
+  height?: string;
+  onSelectSegment?: (idx: number) => void;
+}
+
+/**
+ * Interactive OpenStreetMap (Leaflet) coverage overlay map.
+ * Displays colour-coded predicted/measured route segments, dead-zone markers,
+ * and an approximate cell-tower circle (NO GPS!). Includes a clean offline
+ * schematic mode if tile servers are unreachable.
+ */
+export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
+  route,
+  activeSegmentIndex = 0,
+  selectedOperator = 'Best',
+  height = '340px',
+  onSelectSegment,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const [schematicMode, setSchematicMode] = useState(false);
+
+  useEffect(() => {
+    if (schematicMode || !containerRef.current) return;
+    if (!mapRef.current) {
+      mapRef.current = L.map(containerRef.current, {
+        zoomControl: true,
+        scrollWheelZoom: false,
+      });
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; OpenStreetMap contributors · NetBridge AI (GPS-Free Demo)',
+        maxZoom: 16,
+      }).addTo(mapRef.current);
+      layerGroupRef.current = L.layerGroup().addTo(mapRef.current);
+    }
+
+    const map = mapRef.current;
+    const group = layerGroupRef.current!;
+    group.clearLayers();
+
+    const coords: L.LatLngExpression[] = [];
+    route.segments.forEach((seg, idx) => {
+      const q =
+        selectedOperator === 'Best' ? seg.quality : seg.operatorScores[selectedOperator].quality;
+      const color = SIGNAL_META[q].color;
+      coords.push([seg.lat, seg.lng]);
+
+      if (idx < route.segments.length - 1) {
+        const next = route.segments[idx + 1];
+        L.polyline(
+          [
+            [seg.lat, seg.lng],
+            [next.lat, next.lng],
+          ],
+          {
+            color,
+            weight: q === 'no_signal' ? 8 : 6,
+            opacity: 0.9,
+            dashArray: q === 'no_signal' ? '10 8' : undefined,
+          },
+        ).addTo(group);
+      }
+
+      const isActive = idx === activeSegmentIndex;
+      const marker = L.circleMarker([seg.lat, seg.lng], {
+        radius: isActive ? 10 : q === 'no_signal' ? 8 : 6,
+        color: '#ffffff',
+        weight: isActive ? 3 : 2,
+        fillColor: color,
+        fillOpacity: 1,
+      }).addTo(group);
+
+      marker.bindTooltip(
+        `<div style="font-family:sans-serif;font-size:12px;">
+          <strong>${seg.name}</strong><br/>
+          ${selectedOperator === 'Best' ? seg.tech : seg.operatorScores[selectedOperator].tech} · ${
+          SIGNAL_META[q].label
+        } (${selectedOperator === 'Best' ? seg.signalDbm : seg.operatorScores[selectedOperator].dbm} dBm)<br/>
+          <span style="color:#666">${seg.source} · Conf ${Math.round(seg.confidence * 100)}%</span>
+        </div>`,
+        { direction: 'top', offset: [0, -6] },
+      );
+
+      if (onSelectSegment) {
+        marker.on('click', () => onSelectSegment(idx));
+      }
+
+      // Approximate cell-tower radius ring for the active segment (GPS-free visual honesty)
+      if (isActive) {
+        L.circle([seg.lat, seg.lng], {
+          radius: q === 'no_signal' ? 1200 : 420,
+          color: q === 'no_signal' ? '#D96B52' : '#3E7B78',
+          fillColor: q === 'no_signal' ? '#D96B52' : '#7A9E7E',
+          fillOpacity: 0.16,
+          weight: 1.5,
+          dashArray: '5 5',
+        }).addTo(group);
+      }
+    });
+
+    if (coords.length > 0) {
+      map.fitBounds(L.latLngBounds(coords), { padding: [36, 36] });
+    }
+
+    return () => {
+      // Keep instance alive across prop updates; cleanup on unmount below
+    };
+  }, [route, activeSegmentIndex, selectedOperator, schematicMode, onSelectSegment]);
+
+  useEffect(() => {
+    return () => {
+      if (mapRef.current) {
+        mapRef.current.remove();
+        mapRef.current = null;
+      }
+    };
+  }, []);
+
+  return (
+    <div className="relative overflow-hidden rounded-2xl border border-sage-400/25 bg-[#E8F1E7]">
+      {/* Mode toggle */}
+      <button
+        type="button"
+        onClick={() => {
+          if (mapRef.current) {
+            mapRef.current.remove();
+            mapRef.current = null;
+          }
+          setSchematicMode((v) => !v);
+        }}
+        className="absolute right-3 top-3 z-[400] inline-flex items-center gap-1.5 rounded-full border border-sage-400/30 bg-white/95 px-3 py-1.5 text-[11px] font-semibold text-ink shadow-sm transition hover:bg-sage-50"
+      >
+        {schematicMode ? <Layers className="h-3.5 w-3.5 text-teal-muted" /> : <WifiOff className="h-3.5 w-3.5 text-teal-muted" />}
+        {schematicMode ? 'OpenStreetMap View' : 'Offline Schematic'}
+      </button>
+
+      {schematicMode ? (
+        <div style={{ height }} className="flex flex-col justify-center bg-gradient-to-br from-[#EAF3EA] via-[#F5F2E6] to-[#DCECE0] p-6">
+          <div className="mb-4 flex items-center justify-between">
+            <div>
+              <p className="text-[11px] font-bold uppercase tracking-wider text-teal-muted">Cached Offline Route Map</p>
+              <p className="font-display text-lg font-semibold text-ink">{route.name}</p>
+            </div>
+            <span className="rounded-full bg-white/90 px-2.5 py-1 text-[10px] font-semibold text-ink-soft">
+              No tiles required
+            </span>
+          </div>
+          <svg viewBox="0 0 640 160" className="h-44 w-full">
+            <path
+              d="M36 120 Q150 40 260 92 T470 72 T604 44"
+              fill="none"
+              stroke="#D8E5D7"
+              strokeWidth="16"
+              strokeLinecap="round"
+            />
+            {route.segments.map((seg, i) => {
+              const x = 36 + (i / Math.max(1, route.segments.length - 1)) * 568;
+              const y = 118 - (seg.elevationM / 2400) * 78;
+              const next = route.segments[i + 1];
+              const q =
+                selectedOperator === 'Best' ? seg.quality : seg.operatorScores[selectedOperator].quality;
+              const isAct = i === activeSegmentIndex;
+              return (
+                <g key={seg.id} className="cursor-pointer" onClick={() => onSelectSegment?.(i)}>
+                  {next && (
+                    <line
+                      x1={x}
+                      y1={y}
+                      x2={36 + ((i + 1) / Math.max(1, route.segments.length - 1)) * 568}
+                      y2={118 - (next.elevationM / 2400) * 78}
+                      stroke={SIGNAL_META[q].color}
+                      strokeWidth="6"
+                      strokeDasharray={q === 'no_signal' ? '8 6' : undefined}
+                      strokeLinecap="round"
+                    />
+                  )}
+                  {isAct && (
+                    <circle cx={x} cy={y} r="17" fill={SIGNAL_META[q].color} opacity="0.2" />
+                  )}
+                  <circle
+                    cx={x}
+                    cy={y}
+                    r={isAct ? 9 : 6.5}
+                    fill={SIGNAL_META[q].color}
+                    stroke="#FFFFFF"
+                    strokeWidth="2.5"
+                  />
+                  <text
+                    x={x}
+                    y={y + 24}
+                    textAnchor="middle"
+                    fontSize="9.5"
+                    fontWeight="600"
+                    fill="#35503A"
+                  >
+                    {seg.startKm} km
+                  </text>
+                </g>
+              );
+            })}
+          </svg>
+          <p className="mt-2 text-xs text-ink-soft">
+            Elevation-aware offline route profile. Click any checkpoint dot to inspect coverage details.
+          </p>
+        </div>
+      ) : (
+        <div ref={containerRef} style={{ height, width: '100%' }} />
+      )}
+
+      {/* Legend strip */}
+      <div className="flex flex-wrap items-center gap-3 border-t border-sage-400/20 bg-white/90 px-4 py-2 text-[11px] font-medium text-ink-soft">
+        {(['excellent', 'moderate', 'weak', 'no_signal'] as const).map((q) => (
+          <span key={q} className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: SIGNAL_META[q].color }} />
+            {SIGNAL_META[q].label}
+          </span>
+        ))}
+        <span className="ml-auto text-[10px] text-ink-muted">Dashed circle = approx. cell area (no GPS)</span>
+      </div>
+    </div>
+  );
+};
