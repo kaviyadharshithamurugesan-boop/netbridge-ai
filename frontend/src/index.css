@@ -1,0 +1,359 @@
+@import 'leaflet/dist/leaflet.css';
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-cream: #faf6ee;
+  --bg-beige: #efe6d5;
+  --bg-card: rgba(255, 255, 255, 0.88);
+  --bg-card-solid: #ffffff;
+  --accent-sage: #7a9e7e;
+  --accent-sage-deep: #47684c;
+  --accent-mint: #c7e2cc;
+  --accent-pastel: #dcece0;
+  --accent-teal: #3e7b78;
+  --accent-coral: #d96b52;
+  --accent-coral-soft: #fbeae5;
+  --ink: #23332c;
+  --ink-soft: #4b5e55;
+  --ink-muted: #6f8178;
+  --border-soft: rgba(71, 104, 76, 0.14);
+}
+
+[data-theme='mist'] {
+  --bg-cream: #f3f7f6;
+  --bg-beige: #e3eeec;
+  --accent-sage: #5c918d;
+  --accent-sage-deep: #2e5d5a;
+  --accent-mint: #c2dfd9;
+  --accent-pastel: #d9ece8;
+  --accent-teal: #2c7370;
+}
+
+[data-theme='meadow'] {
+  --bg-cream: #f7f9f2;
+  --bg-beige: #eaeede;
+  --accent-sage: #729c68;
+  --accent-sage-deep: #3f6638;
+  --accent-mint: #cbe4c1;
+  --accent-pastel: #dfefda;
+  --accent-teal: #427d70;
+}
+
+[data-theme='sand'] {
+  --bg-cream: #fbf5ea;
+  --bg-beige: #f0e3ce;
+  --accent-sage: #8a9c76;
+  --accent-sage-deep: #536642;
+  --accent-mint: #d7e1c8;
+  --accent-pastel: #e6ecdb;
+  --accent-teal: #4c7d78;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  color: var(--ink);
+  background: linear-gradient(180deg, var(--bg-cream) 0%, #f1f6ef 42%, var(--bg-beige) 100%);
+  min-height: 100vh;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-display {
+  font-family: 'Fraunces', Georgia, serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Glass-warm elevated card surfaces */
+.nb-card {
+  background: var(--bg-card);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--border-soft);
+  box-shadow: 0 8px 28px -12px rgba(35, 51, 44, 0.1), 0 1px 2px rgba(35, 51, 44, 0.04);
+  transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.25s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.25s ease;
+}
+
+.nb-card-hover:hover {
+  transform: translateY(-3px);
+  box-shadow: 0 18px 40px -16px rgba(35, 51, 44, 0.16), 0 2px 6px rgba(35, 51, 44, 0.05);
+  border-color: rgba(62, 123, 120, 0.28);
+}
+
+.nb-pill {
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid var(--border-soft);
+  backdrop-filter: blur(10px);
+}
+
+/* Subtle organic grain overlay */
+.nb-texture {
+  background-image: radial-gradient(rgba(71, 104, 76, 0.04) 1px, transparent 0);
+  background-size: 22px 22px;
+}
+
+/* Custom sleek scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(71, 104, 76, 0.25);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(62, 123, 120, 0.45);
+}
+
+/* Hide horizontal scrollbar on carousels */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Animated Travel Scenery Keyframes */
+@keyframes driftCloudSlow {
+  0% {
+    transform: translateX(-18vw);
+  }
+  100% {
+    transform: translateX(118vw);
+  }
+}
+
+@keyframes driftCloudMedium {
+  0% {
+    transform: translateX(-25vw);
+  }
+  100% {
+    transform: translateX(115vw);
+  }
+}
+
+@keyframes flyBird {
+  0% {
+    transform: translate(-12vw, 0px) scale(0.9);
+    opacity: 0;
+  }
+  10% {
+    opacity: 0.75;
+  }
+  50% {
+    transform: translate(48vw, -22px) scale(1);
+    opacity: 0.85;
+  }
+  90% {
+    opacity: 0.75;
+  }
+  100% {
+    transform: translate(112vw, -8px) scale(0.85);
+    opacity: 0;
+  }
+}
+
+@keyframes flapWing {
+  0%,
+  100% {
+    transform: scaleY(1);
+  }
+  50% {
+    transform: scaleY(0.35);
+  }
+}
+
+@keyframes swayTree {
+  0%,
+  100% {
+    transform: rotate(-1.6deg);
+  }
+  50% {
+    transform: rotate(1.6deg);
+  }
+}
+
+@keyframes scrollRoad {
+  0% {
+    stroke-dashoffset: 0;
+  }
+  100% {
+    stroke-dashoffset: -120;
+  }
+}
+
+@keyframes walkAlongRoad {
+  0% {
+    transform: translateX(-4vw);
+  }
+  100% {
+    transform: translateX(104vw);
+  }
+}
+
+@keyframes bobStride {
+  0%,
+  100% {
+    transform: translateY(0px) rotate(-1.5deg);
+  }
+  50% {
+    transform: translateY(-4px) rotate(1.5deg);
+  }
+}
+
+@keyframes legSwingA {
+  0%,
+  100% {
+    transform: rotate(-20deg);
+  }
+  50% {
+    transform: rotate(22deg);
+  }
+}
+
+@keyframes legSwingB {
+  0%,
+  100% {
+    transform: rotate(22deg);
+  }
+  50% {
+    transform: rotate(-20deg);
+  }
+}
+
+@keyframes packBounce {
+  0%,
+  100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  50% {
+    transform: translateY(-2px) rotate(-3deg);
+  }
+}
+
+@keyframes gentlePulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 1;
+  }
+}
+
+.cloud-slow {
+  animation: driftCloudSlow 72s linear infinite;
+}
+.cloud-medium {
+  animation: driftCloudMedium 52s linear infinite;
+}
+.cloud-fast {
+  animation: driftCloudSlow 38s linear infinite;
+}
+.bird-fly-1 {
+  animation: flyBird 26s ease-in-out infinite;
+}
+.bird-fly-2 {
+  animation: flyBird 34s ease-in-out 9s infinite;
+}
+.bird-wing {
+  transform-origin: center;
+  animation: flapWing 0.55s ease-in-out infinite;
+}
+.tree-sway {
+  transform-origin: bottom center;
+  animation: swayTree 5.5s ease-in-out infinite;
+}
+.road-dash {
+  animation: scrollRoad 5.2s linear infinite;
+}
+.traveller-track {
+  animation: walkAlongRoad 44s linear infinite;
+}
+.traveller-bob {
+  transform-origin: bottom center;
+  animation: bobStride 0.72s ease-in-out infinite;
+}
+.leg-a {
+  transform-origin: 20px 30px;
+  animation: legSwingA 0.72s ease-in-out infinite;
+}
+.leg-b {
+  transform-origin: 20px 30px;
+  animation: legSwingB 0.72s ease-in-out infinite;
+}
+.pack-bounce {
+  transform-origin: 12px 18px;
+  animation: packBounce 0.72s ease-in-out infinite;
+}
+.sos-pulse {
+  animation: gentlePulse 2.1s ease-in-out infinite;
+}
+
+/* Reduced Motion Accessibility */
+@media (prefers-reduced-motion: reduce) {
+  .cloud-slow,
+  .cloud-medium,
+  .cloud-fast,
+  .bird-fly-1,
+  .bird-fly-2,
+  .bird-wing,
+  .tree-sway,
+  .road-dash,
+  .traveller-track,
+  .traveller-bob,
+  .leg-a,
+  .leg-b,
+  .pack-bounce,
+  .sos-pulse {
+    animation: none !important;
+  }
+}
+
+.reduce-motion .cloud-slow,
+.reduce-motion .cloud-medium,
+.reduce-motion .cloud-fast,
+.reduce-motion .bird-fly-1,
+.reduce-motion .bird-fly-2,
+.reduce-motion .bird-wing,
+.reduce-motion .tree-sway,
+.reduce-motion .road-dash,
+.reduce-motion .traveller-track,
+.reduce-motion .traveller-bob,
+.reduce-motion .leg-a,
+.reduce-motion .leg-b,
+.reduce-motion .pack-bounce {
+  animation: none !important;
+}
+
+/* Leaflet map warm natural polish */
+.leaflet-container {
+  font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
+  background: #e6efe5;
+  border-radius: 1rem;
+  z-index: 1;
+}
+.leaflet-tile-pane {
+  filter: saturate(0.78) brightness(1.02) hue-rotate(-6deg);
+}

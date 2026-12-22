@@ -1,0 +1,192 @@
+/**
+ * NetBridge AI — Frontend API Client.
+ *
+ * Connects the existing React application to the FastAPI + SQLite/PostgreSQL
+ * backend via Vite's `/api` proxy (no database credentials in frontend code).
+ * Gracefully handles offline/unreachable backend states without crashing the UI.
+ */
+
+import {
+  AchievementBadge,
+  AppNotification,
+  CommChannel,
+  CommunityReport,
+  EmergencyAlertRecord,
+  JourneyDiaryEntry,
+  PlannedRoute,
+  PostcardData,
+  PrivacySettings,
+  ThemeSettings,
+  TravelMemory,
+  TrustedContact,
+  UserProfile,
+} from '../types';
+
+const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '/api';
+const TOKEN_KEY = 'netbridge_auth_token';
+
+export function getAuthToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthToken(token: string | null): void {
+  try {
+    if (token) localStorage.setItem(TOKEN_KEY, token);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const token = getAuthToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((options.headers as Record<string, string>) || {}),
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers,
+  });
+
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`API ${res.status}: ${text || res.statusText}`);
+  }
+  return (await res.json()) as T;
+}
+
+export interface BootstrapPayload {
+  userId: string;
+  isDemoAccount: boolean;
+  databaseType: string;
+  gpsUsed: boolean;
+  profile: UserProfile;
+  privacy: PrivacySettings;
+  theme: ThemeSettings;
+  contacts: TrustedContact[];
+  routes: PlannedRoute[];
+  diary: JourneyDiaryEntry[];
+  alerts: EmergencyAlertRecord[];
+  notifications: AppNotification[];
+  achievements: AchievementBadge[];
+  memories: TravelMemory[];
+  postcards: PostcardData[];
+  communityReports: CommunityReport[];
+}
+
+export const api = {
+  health: () => request<{ status: string; database_type: string; database_connected: boolean }>('/health'),
+  bootstrap: () => request<BootstrapPayload>('/bootstrap'),
+
+  // Auth
+  login: (email: string, password: string) =>
+    request<{ user_id: string; access_token: string; display_name: string; email: string }>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }),
+  register: (display_name: string, email: string, password: string, preferred_operator = 'Airtel') =>
+    request<{ user_id: string; access_token: string; display_name: string; email: string }>('/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ display_name, email, password, preferred_operator }),
+    }),
+
+  // Profile, Privacy & Theme
+  updateProfile: (patch: Partial<UserProfile>) =>
+    request<UserProfile>('/profile', { method: 'PUT', body: JSON.stringify(patch) }),
+  updatePrivacy: (patch: Partial<PrivacySettings>) =>
+    request<PrivacySettings>('/privacy', { method: 'PUT', body: JSON.stringify(patch) }),
+  updateTheme: (patch: Partial<ThemeSettings>) =>
+    request<ThemeSettings>('/theme', { method: 'PUT', body: JSON.stringify(patch) }),
+
+  // Trusted Contacts
+  createContact: (contact: Omit<TrustedContact, 'id'>) =>
+    request<TrustedContact>('/contacts', { method: 'POST', body: JSON.stringify(contact) }),
+  updateContact: (id: string, patch: Partial<TrustedContact>) =>
+    request<TrustedContact>(`/contacts/${id}`, { method: 'PUT', body: JSON.stringify(patch) }),
+  deleteContact: (id: string) => request<{ deleted: boolean }>(`/contacts/${id}`, { method: 'DELETE' }),
+
+  // Saved Routes
+  createRoute: (route: PlannedRoute) =>
+    request<PlannedRoute>('/routes', { method: 'POST', body: JSON.stringify(route) }),
+  updateRoute: (id: string, patch: { saved?: boolean; name?: string; lastTravelled?: string }) =>
+    request<PlannedRoute>(`/routes/${id}`, { method: 'PUT', body: JSON.stringify(patch) }),
+  deleteRoute: (id: string) => request<{ deleted: boolean }>(`/routes/${id}`, { method: 'DELETE' }),
+
+  // Journey History & Check-ins
+  createJourney: (entry: Omit<JourneyDiaryEntry, 'id'>) =>
+    request<JourneyDiaryEntry>('/journeys', { method: 'POST', body: JSON.stringify(entry) }),
+  deleteJourney: (id: string) => request<{ deleted: boolean }>(`/journeys/${id}`, { method: 'DELETE' }),
+  createCheckin: (payload: {
+    locationLabel: string;
+    locationSource: string;
+    note: string;
+    timerMinutes: number | null;
+    hasConnectivity: boolean;
+    recipients: string[];
+  }) => request('/checkins', { method: 'POST', body: JSON.stringify(payload) }),
+
+  // Emergency SOS Alerts & Retry Queue
+  createEmergencyAlert: (payload: {
+    event_type: string;
+    channel: CommChannel;
+    location_label: string;
+    location_source: string;
+    accuracy_meters: number | null;
+    message: string;
+    recipients: string[];
+    has_connectivity: boolean;
+  }) => request<EmergencyAlertRecord>('/emergency/alerts', { method: 'POST', body: JSON.stringify(payload) }),
+  retryPendingAlerts: () => request<{ retried: number }>('/emergency/alerts/retry', { method: 'POST' }),
+  resolveSosAlert: (id: string) =>
+    request<EmergencyAlertRecord>(`/emergency/alerts/${id}/resolve`, { method: 'PUT' }),
+
+  // Notifications
+  createNotification: (payload: {
+    category: string;
+    title: string;
+    body: string;
+    severity: string;
+    link?: string;
+  }) => request<AppNotification>('/notifications', { method: 'POST', body: JSON.stringify(payload) }),
+  markNotificationRead: (id: string) =>
+    request<AppNotification>(`/notifications/${id}/read`, { method: 'PUT' }),
+  markAllNotificationsRead: () => request<{ ok: boolean }>('/notifications/read-all', { method: 'PUT' }),
+
+  // Achievements, Memories & Postcards
+  updateAchievement: (id: string, patch: { progress?: number; unlocked?: boolean; unlockedAt?: string }) =>
+    request<AchievementBadge>(`/achievements/${id}`, { method: 'PUT', body: JSON.stringify(patch) }),
+  createMemory: (mem: Omit<TravelMemory, 'id'>) =>
+    request<TravelMemory>('/memories', { method: 'POST', body: JSON.stringify(mem) }),
+  createPostcard: (card: Omit<PostcardData, 'id'>) =>
+    request<PostcardData>('/postcards', { method: 'POST', body: JSON.stringify(card) }),
+
+  // Community Network Reports
+  createCommunityReport: (report: Omit<CommunityReport, 'id' | 'timestamp'> & { user_consented: boolean }) =>
+    request<CommunityReport>('/community/reports', {
+      method: 'POST',
+      body: JSON.stringify({
+        contributor_alias: report.contributor,
+        operator: report.operator,
+        technology: report.tech,
+        signal_dbm: report.signalDbm,
+        quality: report.quality,
+        throughput_mbps: report.throughputMbps,
+        latency_ms: report.latencyMs,
+        packet_loss_pct: report.packetLossPct,
+        area_label: report.areaLabel,
+        approx_lat: report.approxLat,
+        approx_lng: report.approxLng,
+        data_quality: report.dataQuality,
+        user_consented: report.user_consented,
+      }),
+    }),
+};

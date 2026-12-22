@@ -1,0 +1,207 @@
+export type SignalQuality = 'excellent' | 'moderate' | 'weak' | 'no_signal';
+export type OperatorName = 'Jio' | 'Airtel' | 'Vi' | 'BSNL';
+export type ReachabilityStatus =
+  | 'Online and Reachable'
+  | 'Network Becoming Weak'
+  | 'Entering a Dead Zone'
+  | 'Currently Unreachable'
+  | 'Network Restored';
+
+export type DeliveryStatus = 'Sending' | 'Sent' | 'Delivered' | 'Pending' | 'Failed';
+export type CommChannel =
+  | 'Mobile Internet'
+  | 'Wi-Fi Internet'
+  | 'SMS (Carrier / Android Layer)'
+  | 'Secondary SIM (Android Layer)'
+  | 'Wi-Fi Calling (Carrier)'
+  | 'Local Offline Retry Queue';
+
+export interface TrustedContact {
+  id: string;
+  name: string;
+  relationship: string;
+  phone: string;
+  priority: number;
+  notifyPreemptive: boolean;
+  notifyRestored: boolean;
+  notifySos: boolean;
+  shareLiveLocation: boolean;
+  lastAck?: string;
+}
+
+export interface RouteSegment {
+  id: string;
+  name: string;
+  startKm: number;
+  endKm: number;
+  quality: SignalQuality;
+  tech: '5G' | '4G' | '3G' | '2G' | 'None';
+  signalDbm: number;
+  confidence: number;
+  source: 'Measured (Demo)' | 'Predicted (AI Demo Model)' | 'Community Report (Demo)';
+  lat: number;
+  lng: number;
+  elevationM: number;
+  operatorScores: Record<OperatorName, { quality: SignalQuality; dbm: number; tech: string }>;
+  note?: string;
+}
+
+export interface PlannedRoute {
+  id: string;
+  name: string;
+  origin: string;
+  destination: string;
+  distanceKm: number;
+  etaMinutes: number;
+  riskScore: number; // 0-100 (higher = riskier)
+  safetyScore: number; // 0-100 (higher = safer)
+  deadZoneCount: number;
+  recommendedOperator: OperatorName;
+  isAlternative?: boolean;
+  terrain: string;
+  saved: boolean;
+  lastTravelled?: string;
+  segments: RouteSegment[];
+}
+
+export interface EmergencyAlertRecord {
+  id: string;
+  type: 'SOS' | 'Pre-emptive Alert' | 'Network Restored' | 'Check-in';
+  timestamp: string;
+  locationLabel: string;
+  locationSource: string;
+  accuracyMeters: number | null;
+  status: DeliveryStatus;
+  channel: CommChannel;
+  recipients: string[];
+  message: string;
+  attempts: number;
+  honestNote: string;
+}
+
+export interface AppNotification {
+  id: string;
+  category: 'alert' | 'restored' | 'safety' | 'battery' | 'achievement' | 'tip';
+  title: string;
+  body: string;
+  timestamp: string;
+  read: boolean;
+  severity: 'info' | 'warning' | 'critical' | 'success';
+  link?: string;
+}
+
+export interface JourneyDiaryEntry {
+  id: string;
+  title: string;
+  routeName: string;
+  date: string;
+  distanceKm: number;
+  durationMin: number;
+  availabilityPct: number;
+  deadZonesCrossed: number;
+  mood: 'Serene' | 'Adventurous' | 'Cautious' | 'Triumphant';
+  highlight: string;
+  notes: string;
+}
+
+export interface AchievementBadge {
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  progress: number;
+  target: number;
+  unlocked: boolean;
+  unlockedAt?: string;
+  icon: 'compass' | 'shield' | 'route' | 'radio' | 'crown';
+}
+
+export interface CommunityReport {
+  id: string;
+  contributor: string;
+  operator: OperatorName;
+  tech: string;
+  signalDbm: number | null;
+  quality: SignalQuality;
+  throughputMbps: number | null;
+  latencyMs: number | null;
+  packetLossPct: number | null;
+  areaLabel: string;
+  timestamp: string;
+  dataQuality: 'Verified Field (Demo)' | 'Community Submitted' | 'Low Confidence';
+  approxLat: number;
+  approxLng: number;
+}
+
+export interface TravelMemory {
+  id: string;
+  title: string;
+  location: string;
+  date: string;
+  caption: string;
+  palette: [string, string, string];
+  signalTag: SignalQuality;
+  imageUrl?: string;
+}
+
+export interface PostcardData {
+  id: string;
+  title: string;
+  route: string;
+  message: string;
+  stamp: string;
+  theme: 'forest' | 'mist' | 'meadow' | 'sunset';
+  distanceKm: number;
+  safetyScore: number;
+}
+
+export interface ThemeSettings {
+  palette: 'cream' | 'mist' | 'meadow' | 'sand';
+  reducedMotion: boolean;
+  showNetBuddy: boolean;
+  showAnimatedWorld: boolean;
+  showDemoBanner: boolean;
+}
+
+export interface PrivacySettings {
+  locationSharingConsent: boolean;
+  communityDataConsent: boolean;
+  autoPreemptiveAlerts: boolean;
+  autoNetworkRestoredAlert: boolean;
+  lowBatteryAlertEnabled: boolean;
+  lowBatteryThreshold: number;
+  shareApproximateOnly: boolean;
+}
+
+export interface UserProfile {
+  name: string;
+  email: string;
+  homeBase: string;
+  preferredOperator: OperatorName;
+  secondaryOperator: OperatorName;
+  bloodGroup: string;
+  emergencyNote: string;
+  medicalAllergies: string;
+  batteryPct: number;
+}
+
+export interface SimulationState {
+  routeId: string;
+  segmentIndex: number; // 0 .. segments.length - 1
+  progressPct: number; // 0 .. 100 along current route
+  isOfflineSimulated: boolean;
+  isSosActive: boolean;
+  warned300m: boolean;
+  checkInMinutesLeft: number | null;
+  lastUpdatedIso: string;
+}
+
+export type NetBuddyMood =
+  | 'idle'
+  | 'walking'
+  | 'greeting'
+  | 'map'
+  | 'warning'
+  | 'celebrate'
+  | 'tip'
+  | 'emergency';
