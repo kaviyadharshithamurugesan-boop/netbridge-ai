@@ -1,0 +1,101 @@
+"""
+Idempotent database migration runner for NetBridge AI.
+
+Safely upgrades an existing SQLite database (`netbridge_local.db`) in place
+without deleting existing data, recording every applied version in
+`schema_migrations`.
+"""
+
+from __future__ import annotations
+
+from sqlalchemy import inspect, text
+
+from database import Base, SchemaMigration, SessionLocal, engine, is_sqlite
+
+MIGRATIONS: list[tuple[str, str]] = [
+    ("001_initial_core_tables", "Ensure core users, contacts, routes, emergency_events & community_measurements tables exist"),
+    ("002_extended_schema_columns", "Add new profile, consent, route, contact and community columns to existing tables"),
+    ("003_full_domain_tables", "Create all 20+ NetBridge AI tables with foreign keys, relationships and indexes"),
+]
+
+
+def _add_missing_columns(table_name: str, column_defs: list[tuple[str, str]]) -> list[str]:
+    """Safely ALTER TABLE to add missing columns on SQLite/Postgres without data loss."""
+    added: list[str] = []
+    inspector = inspect(engine)
+    if not inspector.has_table(table_name):
+        return added
+    existing = {col["name"] for col in inspector.get_columns(table_name)}
+    with engine.begin() as conn:
+        for col_name, col_sql in column_defs:
+            if col_name not in existing:
+                conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_sql}"))
+                added.append(f"{table_name}.{col_name}")
+    return added
+
+
+def run_migrations() -> dict:
+    """Create missing tables and apply incremental column migrations."""
+    # Ensure schema_migrations + all declared SQLAlchemy tables exist
+    Base.metadata.create_all(bind=engine)
+
+    added_columns: list[str] = []
+    # Safely upgrade pre-existing tables from v1
+    added_columns += _add_missing_columns(
+        "users",
+        [
+            ("is_demo_account", "BOOLEAN DEFAULT 0"),
+            ("updated_at", "DATETIME"),
+        ],
+    )
+    added_columns += _add_missing_columns(
+        "trusted_contacts",
+        [
+            ("share_live_location", "BOOLEAN DEFAULT 1"),
+            ("last_ack", "VARCHAR(200)"),
+        ],
+    )
+    added_columns += _add_missing_columns(
+        "saved_routes",
+        [
+            ("safety_score", "INTEGER DEFAULT 80"),
+            ("terrain", "VARCHAR(160) DEFAULT 'Mixed Corridor'"),
+            ("is_alternative", "BOOLEAN DEFAULT 0"),
+            ("is_saved", "BOOLEAN DEFAULT 1"),
+            ("last_travelled", "VARCHAR(64)"),
+            ("is_demo", "BOOLEAN DEFAULT 1"),
+        ],
+    )
+    added_columns += _add_missing_columns(
+        "community_measurements",
+        [
+            ("data_quality", "VARCHAR(48) DEFAULT 'Community Submitted'"),
+            ("is_demo", "BOOLEAN DEFAULT 0"),
+        ],
+    )
+
+    applied: list[str] = []
+    db = SessionLocal()
+    try:
+        done = {m.version for m in db.query(SchemaMigration).all()}
+        for version, description in MIGRATIONS:
+            if version not in done:
+                db.add(SchemaMigration(version=version, description=description))
+                applied.append(version)
+        db.commit()
+    finally:
+        db.close()
+
+    return {
+        "dialect": "sqlite" if is_sqlite else "postgresql",
+        "tables": sorted(inspect(engine).get_table_names()),
+        "applied_migrations": applied,
+        "added_columns": added_columns,
+    }
+
+
+if __name__ == "__main__":
+    import json
+
+    result = run_migrations()
+    print(json.dumps(result, indent=2))

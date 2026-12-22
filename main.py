@@ -1,0 +1,1524 @@
+"""
+NetBridge AI — FastAPI Backend Server (Database-Integrated).
+
+Connects all NetBridge AI modules to the real SQLite database (via SQLAlchemy,
+with seamless PostgreSQL support via DATABASE_URL environment variable):
+- Automatic idempotent migrations & demo seed on startup
+- Secure bcrypt password hashing + JWT authentication
+- Full CRUD APIs for Users, Profiles, Trusted Contacts, Saved Routes,
+  Coverage Records, Dead Zones, Operators, Signal History, Network Alerts,
+  Emergency SOS Records & Delivery Status, Journey History, Check-ins,
+  Travel Statistics, Achievements, Travel Memories, Postcards, Notifications,
+  Privacy Settings, Theme Settings, and Community Network Reports
+- AI Network Coverage Prediction & Operator Comparison (demo ML pipeline)
+- Real-time WebSocket status stream
+
+SAFETY & PRIVACY:
+- Zero GPS tracking (`navigator.geolocation` is never used).
+- Never fabricates "Delivered" confirmation without real carrier/FCM receipt.
+- Clearly tags demo records (`is_demo=True`) vs user-created records (`is_demo=False`).
+- Passwords are always hashed with bcrypt; credentials are never returned.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from config import CORS_ORIGINS, DATABASE_URL, DEMO_USER_EMAIL
+from database import (
+    Achievement,
+    CommunityMeasurement,
+    EmergencyDeliveryStatus,
+    EmergencyEvent,
+    EmergencySosRecord,
+    JourneyCheckin,
+    JourneyHistory,
+    NetworkAlert,
+    NetworkCoverageRecord,
+    NetworkDeadZone,
+    NetworkOperator,
+    Notification,
+    SavedRoute,
+    SignalHistory,
+    TravelMemory,
+    TravelPostcard,
+    TravelStatistics,
+    TrustedContact,
+    UserAccount,
+    UserPrivacySettings,
+    UserProfile,
+    UserThemeSettings,
+    check_db_connection,
+    get_db,
+    is_sqlite,
+)
+from migrations import run_migrations
+from ml.pipeline import NetworkCoverageModel, SegmentFeatures
+from security import create_access_token, decode_access_token, hash_password, verify_password
+from seed import DEMO_USER_ID, seed_database
+
+model = NetworkCoverageModel()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    run_migrations()
+    seed_database()
+    model.train()
+    yield
+
+
+app = FastAPI(
+    title="NetBridge AI API",
+    version="2.0.0",
+    description="Database-Integrated Network Intelligence, Personal Safety & Smart Travel Companion API",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class ConnectionManager:
+    def __init__(self) -> None:
+        self.active: List[WebSocket] = []
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self.active.append(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        if ws in self.active:
+            self.active.remove(ws)
+
+    async def broadcast(self, payload: Dict) -> None:
+        stale = []
+        for ws in self.active:
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                stale.append(ws)
+        for ws in stale:
+            self.disconnect(ws)
+
+
+ws_manager = ConnectionManager()
+
+
+# ---------------------------------------------------------------------------
+# Helper Serializers (keep frontend data shapes 100% intact)
+# ---------------------------------------------------------------------------
+def _safe_json_load(raw: Optional[str], default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
+def _serialize_contact(c: TrustedContact) -> dict:
+    return {
+        "id": c.id,
+        "name": c.name,
+        "relationship": c.relationship_label,
+        "phone": c.phone_masked,
+        "priority": c.priority,
+        "notifyPreemptive": bool(c.notify_preemptive),
+        "notifyRestored": bool(c.notify_restored),
+        "notifySos": bool(c.notify_sos),
+        "shareLiveLocation": bool(c.share_live_location),
+        "lastAck": c.last_ack,
+    }
+
+
+def _serialize_route(r: SavedRoute) -> dict:
+    return {
+        "id": r.id,
+        "name": r.name,
+        "origin": r.origin,
+        "destination": r.destination,
+        "distanceKm": r.distance_km,
+        "etaMinutes": r.eta_minutes,
+        "riskScore": r.network_risk_score,
+        "safetyScore": r.safety_score,
+        "deadZoneCount": r.dead_zone_count,
+        "recommendedOperator": r.recommended_operator,
+        "terrain": r.terrain,
+        "isAlternative": bool(r.is_alternative),
+        "saved": bool(r.is_saved),
+        "lastTravelled": r.last_travelled,
+        "isDemo": bool(r.is_demo),
+        "segments": _safe_json_load(r.segments_json, []),
+    }
+
+
+def _serialize_journey(j: JourneyHistory) -> dict:
+    return {
+        "id": j.id,
+        "title": j.title,
+        "routeName": j.route_name,
+        "date": j.journey_date,
+        "distanceKm": j.distance_km,
+        "durationMin": j.duration_min,
+        "availabilityPct": j.availability_pct,
+        "deadZonesCrossed": j.dead_zones_crossed,
+        "mood": j.mood,
+        "highlight": j.highlight,
+        "notes": j.notes or "",
+        "isDemo": bool(j.is_demo),
+    }
+
+
+def _serialize_sos(a: EmergencySosRecord) -> dict:
+    return {
+        "id": a.id,
+        "type": a.event_type,
+        "timestamp": a.created_at.strftime("%Y-%m-%d %H:%M IST") if a.created_at else "Just now",
+        "locationLabel": a.location_label,
+        "locationSource": a.location_source,
+        "accuracyMeters": a.accuracy_meters,
+        "status": a.status,
+        "channel": a.channel,
+        "recipients": _safe_json_load(a.recipients_json, []),
+        "message": a.message,
+        "attempts": a.attempts,
+        "isResolved": bool(a.is_resolved),
+        "honestNote": a.honest_note or "",
+        "isDemo": bool(a.is_demo),
+        "deliveryStatuses": [
+            {
+                "id": d.id,
+                "recipientName": d.recipient_name,
+                "channel": d.channel,
+                "status": d.status,
+                "attemptNumber": d.attempt_number,
+                "honestNote": d.honest_note,
+            }
+            for d in (a.delivery_statuses or [])
+        ],
+    }
+
+
+def _serialize_notification(n: Notification) -> dict:
+    return {
+        "id": n.id,
+        "category": n.category,
+        "title": n.title,
+        "body": n.body,
+        "timestamp": n.timestamp_label or "Just now",
+        "read": bool(n.is_read),
+        "severity": n.severity,
+        "link": n.link,
+        "isDemo": bool(n.is_demo),
+    }
+
+
+def _serialize_achievement(b: Achievement) -> dict:
+    return {
+        "id": b.id,
+        "badgeKey": b.badge_key,
+        "title": b.title,
+        "description": b.description,
+        "category": b.category,
+        "progress": b.progress,
+        "target": b.target,
+        "unlocked": bool(b.unlocked),
+        "unlockedAt": b.unlocked_at,
+        "icon": b.icon,
+    }
+
+
+def _serialize_memory(m: TravelMemory) -> dict:
+    return {
+        "id": m.id,
+        "title": m.title,
+        "location": m.location,
+        "date": m.memory_date,
+        "caption": m.caption or "",
+        "palette": _safe_json_load(m.palette_json, ["#DCECE0", "#7A9E7E", "#3E7B78"]),
+        "signalTag": m.signal_tag,
+        "imageUrl": m.image_url,
+    }
+
+
+def _serialize_postcard(p: TravelPostcard) -> dict:
+    return {
+        "id": p.id,
+        "title": p.title,
+        "route": p.route_label,
+        "message": p.message,
+        "stamp": p.stamp,
+        "theme": p.theme,
+        "distanceKm": p.distance_km,
+        "safetyScore": p.safety_score,
+    }
+
+
+def _serialize_community(r: CommunityMeasurement) -> dict:
+    return {
+        "id": r.id,
+        "contributor": r.contributor_alias,
+        "operator": r.operator,
+        "tech": r.technology,
+        "signalDbm": r.signal_dbm,
+        "quality": r.quality,
+        "throughputMbps": r.throughput_mbps,
+        "latencyMs": r.latency_ms,
+        "packetLossPct": r.packet_loss_pct,
+        "areaLabel": r.area_label,
+        "timestamp": r.created_at.strftime("%Y-%m-%d %H:%M") if r.created_at else "Just now",
+        "dataQuality": r.data_quality or "Community Submitted",
+        "approxLat": r.approx_lat,
+        "approxLng": r.approx_lng,
+        "isDemo": bool(r.is_demo),
+    }
+
+
+def _serialize_profile(user: UserAccount, prof: Optional[UserProfile]) -> dict:
+    return {
+        "name": user.display_name,
+        "email": user.email,
+        "homeBase": prof.home_base if prof else "Coimbatore, Tamil Nadu",
+        "preferredOperator": (prof.preferred_operator if prof else user.preferred_operator) or "Airtel",
+        "secondaryOperator": (prof.secondary_operator if prof else "BSNL") or "BSNL",
+        "bloodGroup": prof.blood_group if prof else "O+",
+        "emergencyNote": prof.emergency_note if prof else "",
+        "medicalAllergies": prof.medical_allergies if prof else "None reported",
+        "batteryPct": prof.battery_pct if prof else 78,
+    }
+
+
+def _serialize_privacy(p: Optional[UserPrivacySettings]) -> dict:
+    if not p:
+        return {
+            "locationSharingConsent": True,
+            "communityDataConsent": False,
+            "autoPreemptiveAlerts": True,
+            "autoNetworkRestoredAlert": True,
+            "lowBatteryAlertEnabled": True,
+            "lowBatteryThreshold": 25,
+            "shareApproximateOnly": True,
+        }
+    return {
+        "locationSharingConsent": bool(p.location_sharing_consent),
+        "communityDataConsent": bool(p.community_data_consent),
+        "autoPreemptiveAlerts": bool(p.auto_preemptive_alerts),
+        "autoNetworkRestoredAlert": bool(p.auto_network_restored_alert),
+        "lowBatteryAlertEnabled": bool(p.low_battery_alert_enabled),
+        "lowBatteryThreshold": p.low_battery_threshold,
+        "shareApproximateOnly": bool(p.share_approximate_only),
+    }
+
+
+def _serialize_theme(t: Optional[UserThemeSettings]) -> dict:
+    if not t:
+        return {
+            "palette": "cream",
+            "reducedMotion": False,
+            "showNetBuddy": True,
+            "showAnimatedWorld": True,
+            "showDemoBanner": True,
+        }
+    return {
+        "palette": t.palette,
+        "reducedMotion": bool(t.reduced_motion),
+        "showNetBuddy": bool(t.show_net_buddy),
+        "showAnimatedWorld": bool(t.show_animated_world),
+        "showDemoBanner": bool(t.show_demo_banner),
+    }
+
+
+def _resolve_user(
+    db: Session,
+    user_id: Optional[str] = None,
+    authorization: Optional[str] = None,
+) -> UserAccount:
+    """Resolve authenticated user from Bearer JWT if provided, else fallback to user_id / demo user."""
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization[7:].strip()
+        payload = decode_access_token(token)
+        if payload and payload.get("sub"):
+            user = db.query(UserAccount).filter(UserAccount.id == payload["sub"]).first()
+            if user:
+                return user
+        raise HTTPException(status_code=401, detail="Invalid or expired authentication token")
+
+    target_id = user_id or DEMO_USER_ID
+    user = db.query(UserAccount).filter(UserAccount.id == target_id).first()
+    if not user:
+        user = db.query(UserAccount).filter(UserAccount.email == DEMO_USER_EMAIL).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    return user
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Validation Schemas
+# ---------------------------------------------------------------------------
+class RegisterRequest(BaseModel):
+    display_name: str = Field(..., min_length=2, max_length=120)
+    email: str = Field(..., min_length=5, max_length=160)
+    password: str = Field(..., min_length=8, max_length=128)
+    preferred_operator: str = "Airtel"
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=160)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class ProfileUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=120)
+    email: Optional[str] = Field(None, min_length=5, max_length=160)
+    homeBase: Optional[str] = None
+    preferredOperator: Optional[str] = None
+    secondaryOperator: Optional[str] = None
+    bloodGroup: Optional[str] = None
+    emergencyNote: Optional[str] = None
+    medicalAllergies: Optional[str] = None
+    batteryPct: Optional[int] = Field(None, ge=0, le=100)
+
+
+class PrivacyUpdate(BaseModel):
+    locationSharingConsent: Optional[bool] = None
+    communityDataConsent: Optional[bool] = None
+    autoPreemptiveAlerts: Optional[bool] = None
+    autoNetworkRestoredAlert: Optional[bool] = None
+    lowBatteryAlertEnabled: Optional[bool] = None
+    lowBatteryThreshold: Optional[int] = Field(None, ge=5, le=90)
+    shareApproximateOnly: Optional[bool] = None
+
+
+class ThemeUpdate(BaseModel):
+    palette: Optional[str] = None
+    reducedMotion: Optional[bool] = None
+    showNetBuddy: Optional[bool] = None
+    showAnimatedWorld: Optional[bool] = None
+    showDemoBanner: Optional[bool] = None
+
+
+class ContactCreate(BaseModel):
+    user_id: Optional[str] = None
+    name: str = Field(..., min_length=1, max_length=120)
+    relationship: str = Field(..., min_length=1, max_length=60)
+    phone: str = Field(..., min_length=3, max_length=48)
+    priority: int = Field(1, ge=1, le=99)
+    notifyPreemptive: bool = True
+    notifyRestored: bool = True
+    notifySos: bool = True
+    shareLiveLocation: bool = True
+
+
+class ContactUpdate(BaseModel):
+    name: Optional[str] = None
+    relationship: Optional[str] = None
+    phone: Optional[str] = None
+    priority: Optional[int] = Field(None, ge=1, le=99)
+    notifyPreemptive: Optional[bool] = None
+    notifyRestored: Optional[bool] = None
+    notifySos: Optional[bool] = None
+    shareLiveLocation: Optional[bool] = None
+
+
+class RouteCreate(BaseModel):
+    user_id: Optional[str] = None
+    id: Optional[str] = None
+    name: str = Field(..., min_length=2, max_length=160)
+    origin: str = Field(..., min_length=1, max_length=160)
+    destination: str = Field(..., min_length=1, max_length=160)
+    distanceKm: float = Field(..., gt=0, le=5000)
+    etaMinutes: int = Field(..., gt=0, le=10000)
+    riskScore: int = Field(..., ge=0, le=100)
+    safetyScore: int = Field(80, ge=0, le=100)
+    deadZoneCount: int = Field(0, ge=0)
+    recommendedOperator: str = "Airtel"
+    terrain: str = "Mixed Corridor"
+    isAlternative: bool = False
+    saved: bool = True
+    lastTravelled: Optional[str] = None
+    segments: List[Dict[str, Any]] = []
+
+
+class RouteUpdate(BaseModel):
+    saved: Optional[bool] = None
+    name: Optional[str] = None
+    lastTravelled: Optional[str] = None
+
+
+class JourneyCreate(BaseModel):
+    user_id: Optional[str] = None
+    route_id: Optional[str] = None
+    title: str = Field(..., min_length=1, max_length=160)
+    routeName: str = Field(..., min_length=1, max_length=160)
+    date: str
+    distanceKm: float = Field(..., gt=0, le=5000)
+    durationMin: int = Field(..., gt=0, le=10000)
+    availabilityPct: int = Field(85, ge=0, le=100)
+    deadZonesCrossed: int = Field(0, ge=0)
+    mood: str = "Serene"
+    highlight: str = Field(..., min_length=1)
+    notes: str = ""
+
+
+class CheckinCreate(BaseModel):
+    user_id: Optional[str] = None
+    locationLabel: str = Field(..., min_length=1, max_length=200)
+    locationSource: str = "user_confirmed_checkpoint"
+    note: str = "Safe check-in confirmed."
+    timerMinutes: Optional[int] = 30
+    hasConnectivity: bool = True
+    recipients: List[str] = []
+
+
+class EmergencyAlertCreate(BaseModel):
+    user_id: Optional[str] = None
+    event_type: str = "SOS"
+    channel: str = "Mobile Internet"
+    location_label: str = Field(..., min_length=1, max_length=200)
+    location_source: str = "cell_tower_estimate"
+    accuracy_meters: Optional[int] = None
+    message: str = Field(..., min_length=1)
+    recipients: List[str] = []
+    has_connectivity: bool = False
+
+
+class NotificationCreate(BaseModel):
+    user_id: Optional[str] = None
+    category: str = "info"
+    title: str = Field(..., min_length=1, max_length=160)
+    body: str = Field(..., min_length=1)
+    severity: str = "info"
+    link: Optional[str] = None
+
+
+class AchievementUpdate(BaseModel):
+    progress: Optional[int] = Field(None, ge=0)
+    unlocked: Optional[bool] = None
+    unlockedAt: Optional[str] = None
+
+
+class MemoryCreate(BaseModel):
+    user_id: Optional[str] = None
+    title: str = Field(..., min_length=1, max_length=160)
+    location: str = Field(..., min_length=1, max_length=160)
+    date: str
+    caption: str = ""
+    palette: List[str] = ["#DCECE0", "#7A9E7E", "#3E7B78"]
+    signalTag: str = "moderate"
+    imageUrl: Optional[str] = None
+
+
+class PostcardCreate(BaseModel):
+    user_id: Optional[str] = None
+    title: str = Field(..., min_length=1, max_length=160)
+    route: str = Field(..., min_length=1, max_length=160)
+    message: str = Field(..., min_length=1)
+    stamp: str = "NETBRIDGE"
+    theme: str = "forest"
+    distanceKm: float = 0.0
+    safetyScore: int = 80
+
+
+class CommunityReportCreate(BaseModel):
+    contributor_alias: str = "Anonymous Explorer"
+    operator: str
+    technology: str
+    signal_dbm: Optional[int] = None
+    quality: str
+    throughput_mbps: Optional[float] = None
+    latency_ms: Optional[int] = None
+    packet_loss_pct: Optional[float] = None
+    area_label: str = Field(..., min_length=1, max_length=160)
+    approx_lat: float
+    approx_lng: float
+    data_quality: str = "Community Submitted"
+    user_consented: bool = False
+
+
+class PredictRequest(BaseModel):
+    operator: str = "Airtel"
+    elevation_m: float = Field(ge=0, le=8848)
+    forest_density: float = Field(ge=0, le=1)
+    tower_distance_km: float = Field(ge=0.1, le=50)
+    terrain_obstruction: float = Field(ge=0, le=1)
+    weather_attenuation: float = Field(ge=0, le=1, default=0.15)
+    hour_of_day: int = Field(ge=0, le=23, default=14)
+
+
+# ---------------------------------------------------------------------------
+# Health, DB Status & Bootstrap Hydration
+# ---------------------------------------------------------------------------
+@app.get("/api/health")
+def health(db: Session = Depends(get_db)):
+    connected = check_db_connection()
+    return {
+        "status": "ok" if connected else "degraded",
+        "service": "NetBridge AI API",
+        "database_type": "SQLite" if is_sqlite else "PostgreSQL",
+        "database_connected": connected,
+        "gps_used": False,
+        "counts": {
+            "users": db.query(UserAccount).count(),
+            "contacts": db.query(TrustedContact).count(),
+            "routes": db.query(SavedRoute).count(),
+            "journeys": db.query(JourneyHistory).count(),
+            "sos_records": db.query(EmergencySosRecord).count(),
+            "notifications": db.query(Notification).count(),
+            "community_reports": db.query(CommunityMeasurement).count(),
+        },
+        "model_metrics": model.metrics,
+    }
+
+
+@app.get("/api/bootstrap")
+def bootstrap(
+    user_id: Optional[str] = Query(None),
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """Single-shot hydration endpoint returning all DB-backed data for the existing UI."""
+    user = _resolve_user(db, user_id, authorization)
+    prof = db.query(UserProfile).filter(UserProfile.user_id == user.id).first()
+    priv = db.query(UserPrivacySettings).filter(UserPrivacySettings.user_id == user.id).first()
+    thm = db.query(UserThemeSettings).filter(UserThemeSettings.user_id == user.id).first()
+    stats = db.query(TravelStatistics).filter(TravelStatistics.user_id == user.id).first()
+
+    contacts = (
+        db.query(TrustedContact)
+        .filter(TrustedContact.user_id == user.id)
+        .order_by(TrustedContact.priority.asc(), TrustedContact.created_at.asc())
+        .all()
+    )
+    routes = (
+        db.query(SavedRoute)
+        .filter(SavedRoute.user_id == user.id)
+        .order_by(SavedRoute.created_at.desc())
+        .all()
+    )
+    journeys = (
+        db.query(JourneyHistory)
+        .filter(JourneyHistory.user_id == user.id)
+        .order_by(JourneyHistory.created_at.desc())
+        .all()
+    )
+    alerts = (
+        db.query(EmergencySosRecord)
+        .filter(EmergencySosRecord.user_id == user.id)
+        .order_by(EmergencySosRecord.created_at.desc())
+        .all()
+    )
+    notifications = (
+        db.query(Notification)
+        .filter(Notification.user_id == user.id)
+        .order_by(Notification.created_at.desc())
+        .all()
+    )
+    achievements = db.query(Achievement).filter(Achievement.user_id == user.id).all()
+    memories = (
+        db.query(TravelMemory)
+        .filter(TravelMemory.user_id == user.id)
+        .order_by(TravelMemory.created_at.desc())
+        .all()
+    )
+    postcards = (
+        db.query(TravelPostcard)
+        .filter(TravelPostcard.user_id == user.id)
+        .order_by(TravelPostcard.created_at.desc())
+        .all()
+    )
+    community = (
+        db.query(CommunityMeasurement)
+        .order_by(CommunityMeasurement.created_at.desc())
+        .limit(100)
+        .all()
+    )
+
+    return {
+        "userId": user.id,
+        "isDemoAccount": bool(user.is_demo_account),
+        "databaseType": "SQLite" if is_sqlite else "PostgreSQL",
+        "gpsUsed": False,
+        "profile": _serialize_profile(user, prof),
+        "privacy": _serialize_privacy(priv),
+        "theme": _serialize_theme(thm),
+        "contacts": [_serialize_contact(c) for c in contacts],
+        "routes": [_serialize_route(r) for r in routes],
+        "diary": [_serialize_journey(j) for j in journeys],
+        "alerts": [_serialize_sos(a) for a in alerts],
+        "notifications": [_serialize_notification(n) for n in notifications],
+        "achievements": [_serialize_achievement(b) for b in achievements],
+        "memories": [_serialize_memory(m) for m in memories],
+        "postcards": [_serialize_postcard(p) for p in postcards],
+        "communityReports": [_serialize_community(r) for r in community],
+        "travelStats": {
+            "totalDistanceKm": stats.total_distance_km if stats else 0.0,
+            "totalJourneys": stats.total_journeys if stats else 0,
+            "avgAvailabilityPct": stats.avg_availability_pct if stats else 86.0,
+            "deadZonesDiscovered": stats.dead_zones_discovered if stats else 0,
+            "completedSafely": stats.completed_safely if stats else 0,
+            "weeklySummary": _safe_json_load(stats.weekly_summary_json, []) if stats else [],
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Authentication (bcrypt + JWT)
+# ---------------------------------------------------------------------------
+@app.post("/api/auth/register", status_code=201)
+def register_user(req: RegisterRequest, db: Session = Depends(get_db)):
+    email = req.email.lower().strip()
+    if db.query(UserAccount).filter(UserAccount.email == email).first():
+        raise HTTPException(status_code=409, detail="Email already registered")
+
+    uid = str(uuid.uuid4())
+    user = UserAccount(
+        id=uid,
+        display_name=req.display_name.strip(),
+        email=email,
+        password_hash=hash_password(req.password),
+        preferred_operator=req.preferred_operator,
+        is_demo_account=False,
+    )
+    db.add(user)
+    db.flush()
+    db.add(UserProfile(id=f"prof-{uid}", user_id=uid, preferred_operator=req.preferred_operator))
+    db.add(UserPrivacySettings(id=f"priv-{uid}", user_id=uid))
+    db.add(UserThemeSettings(id=f"thm-{uid}", user_id=uid))
+    db.add(TravelStatistics(id=f"stat-{uid}", user_id=uid, is_demo=False))
+    db.commit()
+
+    token = create_access_token(uid, email, is_demo=False)
+    return {
+        "user_id": uid,
+        "display_name": user.display_name,
+        "email": user.email,
+        "access_token": token,
+        "token_type": "bearer",
+    }
+
+
+@app.post("/api/auth/login")
+def login_user(req: LoginRequest, db: Session = Depends(get_db)):
+    email = req.email.lower().strip()
+    user = db.query(UserAccount).filter(UserAccount.email == email).first()
+    if not user or not verify_password(req.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    token = create_access_token(user.id, user.email, is_demo=bool(user.is_demo_account))
+    return {
+        "user_id": user.id,
+        "display_name": user.display_name,
+        "email": user.email,
+        "is_demo_account": bool(user.is_demo_account),
+        "access_token": token,
+        "token_type": "bearer",
+    }
+
+
+@app.delete("/api/users/{user_id}")
+def delete_account(user_id: str, db: Session = Depends(get_db)):
+    user = db.query(UserAccount).filter(UserAccount.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    db.delete(user)
+    db.commit()
+    return {"deleted": True, "user_id": user_id}
+
+
+# ---------------------------------------------------------------------------
+# User Profile, Privacy Settings & Theme Settings
+# ---------------------------------------------------------------------------
+@app.get("/api/profile")
+def get_profile(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    prof = db.query(UserProfile).filter(UserProfile.user_id == user.id).first()
+    return _serialize_profile(user, prof)
+
+
+@app.put("/api/profile")
+def update_profile(req: ProfileUpdate, user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    prof = db.query(UserProfile).filter(UserProfile.user_id == user.id).first()
+    if not prof:
+        prof = UserProfile(id=f"prof-{user.id}", user_id=user.id)
+        db.add(prof)
+    if req.name is not None:
+        user.display_name = req.name.strip()
+    if req.email is not None:
+        new_email = req.email.lower().strip()
+        conflict = db.query(UserAccount).filter(UserAccount.email == new_email, UserAccount.id != user.id).first()
+        if conflict:
+            raise HTTPException(status_code=409, detail="Email already in use")
+        user.email = new_email
+    if req.homeBase is not None:
+        prof.home_base = req.homeBase
+    if req.preferredOperator is not None:
+        prof.preferred_operator = req.preferredOperator
+        user.preferred_operator = req.preferredOperator
+    if req.secondaryOperator is not None:
+        prof.secondary_operator = req.secondaryOperator
+    if req.bloodGroup is not None:
+        prof.blood_group = req.bloodGroup
+    if req.emergencyNote is not None:
+        prof.emergency_note = req.emergencyNote
+    if req.medicalAllergies is not None:
+        prof.medical_allergies = req.medicalAllergies
+    if req.batteryPct is not None:
+        prof.battery_pct = req.batteryPct
+    db.commit()
+    db.refresh(user)
+    db.refresh(prof)
+    return _serialize_profile(user, prof)
+
+
+@app.get("/api/privacy")
+def get_privacy(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    priv = db.query(UserPrivacySettings).filter(UserPrivacySettings.user_id == user.id).first()
+    return _serialize_privacy(priv)
+
+
+@app.put("/api/privacy")
+def update_privacy(req: PrivacyUpdate, user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    priv = db.query(UserPrivacySettings).filter(UserPrivacySettings.user_id == user.id).first()
+    if not priv:
+        priv = UserPrivacySettings(id=f"priv-{user.id}", user_id=user.id)
+        db.add(priv)
+    mapping = {
+        "locationSharingConsent": "location_sharing_consent",
+        "communityDataConsent": "community_data_consent",
+        "autoPreemptiveAlerts": "auto_preemptive_alerts",
+        "autoNetworkRestoredAlert": "auto_network_restored_alert",
+        "lowBatteryAlertEnabled": "low_battery_alert_enabled",
+        "lowBatteryThreshold": "low_battery_threshold",
+        "shareApproximateOnly": "share_approximate_only",
+    }
+    for k, col in mapping.items():
+        val = getattr(req, k)
+        if val is not None:
+            setattr(priv, col, val)
+    user.location_sharing_consent = bool(priv.location_sharing_consent)
+    user.community_data_consent = bool(priv.community_data_consent)
+    user.auto_preemptive_alerts = bool(priv.auto_preemptive_alerts)
+    db.commit()
+    db.refresh(priv)
+    return _serialize_privacy(priv)
+
+
+@app.get("/api/theme")
+def get_theme(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    thm = db.query(UserThemeSettings).filter(UserThemeSettings.user_id == user.id).first()
+    return _serialize_theme(thm)
+
+
+@app.put("/api/theme")
+def update_theme(req: ThemeUpdate, user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    thm = db.query(UserThemeSettings).filter(UserThemeSettings.user_id == user.id).first()
+    if not thm:
+        thm = UserThemeSettings(id=f"thm-{user.id}", user_id=user.id)
+        db.add(thm)
+    mapping = {
+        "palette": "palette",
+        "reducedMotion": "reduced_motion",
+        "showNetBuddy": "show_net_buddy",
+        "showAnimatedWorld": "show_animated_world",
+        "showDemoBanner": "show_demo_banner",
+    }
+    for k, col in mapping.items():
+        val = getattr(req, k)
+        if val is not None:
+            setattr(thm, col, val)
+    db.commit()
+    db.refresh(thm)
+    return _serialize_theme(thm)
+
+
+# ---------------------------------------------------------------------------
+# Trusted Contacts CRUD
+# ---------------------------------------------------------------------------
+@app.get("/api/contacts/{user_id}")
+def list_contacts_by_user(user_id: str, db: Session = Depends(get_db)):
+    rows = (
+        db.query(TrustedContact)
+        .filter(TrustedContact.user_id == user_id)
+        .order_by(TrustedContact.priority.asc(), TrustedContact.created_at.asc())
+        .all()
+    )
+    return [_serialize_contact(c) for c in rows]
+
+
+@app.get("/api/contacts")
+def list_contacts(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    return list_contacts_by_user(user.id, db)
+
+
+@app.post("/api/contacts", status_code=201)
+def create_contact(req: ContactCreate, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, req.user_id, authorization)
+    contact = TrustedContact(
+        id=f"ct-{uuid.uuid4().hex[:10]}",
+        user_id=user.id,
+        name=req.name.strip(),
+        relationship_label=req.relationship.strip(),
+        phone_masked=req.phone.strip(),
+        priority=req.priority,
+        notify_preemptive=req.notifyPreemptive,
+        notify_restored=req.notifyRestored,
+        notify_sos=req.notifySos,
+        share_live_location=req.shareLiveLocation,
+    )
+    db.add(contact)
+    db.commit()
+    db.refresh(contact)
+    return _serialize_contact(contact)
+
+
+@app.put("/api/contacts/{contact_id}")
+def update_contact(contact_id: str, req: ContactUpdate, db: Session = Depends(get_db)):
+    contact = db.query(TrustedContact).filter(TrustedContact.id == contact_id).first()
+    if not contact:
+        raise HTTPException(status_code=404, detail="Trusted contact not found")
+    if req.name is not None:
+        contact.name = req.name.strip()
+    if req.relationship is not None:
+        contact.relationship_label = req.relationship.strip()
+    if req.phone is not None:
+        contact.phone_masked = req.phone.strip()
+    if req.priority is not None:
+        contact.priority = req.priority
+    if req.notifyPreemptive is not None:
+        contact.notify_preemptive = req.notifyPreemptive
+    if req.notifyRestored is not None:
+        contact.notify_restored = req.notifyRestored
+    if req.notifySos is not None:
+        contact.notify_sos = req.notifySos
+    if req.shareLiveLocation is not None:
+        contact.share_live_location = req.shareLiveLocation
+    db.commit()
+    db.refresh(contact)
+    return _serialize_contact(contact)
+
+
+@app.delete("/api/contacts/{contact_id}")
+def delete_contact(contact_id: str, db: Session = Depends(get_db)):
+    contact = db.query(TrustedContact).filter(TrustedContact.id == contact_id).first()
+    if not contact:
+        raise HTTPException(status_code=404, detail="Trusted contact not found")
+    db.delete(contact)
+    db.commit()
+    return {"deleted": True, "id": contact_id}
+
+
+# ---------------------------------------------------------------------------
+# Saved Routes CRUD
+# ---------------------------------------------------------------------------
+@app.get("/api/routes/{user_id}")
+def list_routes_by_user(user_id: str, db: Session = Depends(get_db)):
+    rows = (
+        db.query(SavedRoute)
+        .filter(SavedRoute.user_id == user_id)
+        .order_by(SavedRoute.created_at.desc())
+        .all()
+    )
+    return [_serialize_route(r) for r in rows]
+
+
+@app.get("/api/routes")
+def list_routes(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    return list_routes_by_user(user.id, db)
+
+
+@app.post("/api/routes", status_code=201)
+def create_route(req: RouteCreate, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, req.user_id, authorization)
+    rid = req.id or f"rt-{uuid.uuid4().hex[:10]}"
+    route = SavedRoute(
+        id=rid,
+        user_id=user.id,
+        name=req.name.strip(),
+        origin=req.origin.strip(),
+        destination=req.destination.strip(),
+        distance_km=req.distanceKm,
+        eta_minutes=req.etaMinutes,
+        network_risk_score=req.riskScore,
+        safety_score=req.safetyScore,
+        dead_zone_count=req.deadZoneCount,
+        recommended_operator=req.recommendedOperator,
+        terrain=req.terrain,
+        is_alternative=req.isAlternative,
+        is_saved=req.saved,
+        last_travelled=req.lastTravelled or "Planned just now",
+        segments_json=json.dumps(req.segments),
+        is_demo=False,
+    )
+    db.add(route)
+    db.commit()
+    db.refresh(route)
+    return _serialize_route(route)
+
+
+@app.put("/api/routes/{route_id}")
+def update_route(route_id: str, req: RouteUpdate, db: Session = Depends(get_db)):
+    route = db.query(SavedRoute).filter(SavedRoute.id == route_id).first()
+    if not route:
+        raise HTTPException(status_code=404, detail="Route not found")
+    if req.saved is not None:
+        route.is_saved = req.saved
+    if req.name is not None:
+        route.name = req.name.strip()
+    if req.lastTravelled is not None:
+        route.last_travelled = req.lastTravelled
+    db.commit()
+    db.refresh(route)
+    return _serialize_route(route)
+
+
+@app.delete("/api/routes/{route_id}")
+def delete_route(route_id: str, db: Session = Depends(get_db)):
+    route = db.query(SavedRoute).filter(SavedRoute.id == route_id).first()
+    if not route:
+        raise HTTPException(status_code=404, detail="Route not found")
+    db.delete(route)
+    db.commit()
+    return {"deleted": True, "id": route_id}
+
+
+# ---------------------------------------------------------------------------
+# Journey History & Check-ins CRUD
+# ---------------------------------------------------------------------------
+@app.get("/api/journeys")
+def list_journeys(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    rows = (
+        db.query(JourneyHistory)
+        .filter(JourneyHistory.user_id == user.id)
+        .order_by(JourneyHistory.created_at.desc())
+        .all()
+    )
+    return [_serialize_journey(j) for j in rows]
+
+
+@app.post("/api/journeys", status_code=201)
+def create_journey(req: JourneyCreate, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, req.user_id, authorization)
+    entry = JourneyHistory(
+        id=f"jr-{uuid.uuid4().hex[:10]}",
+        user_id=user.id,
+        route_id=req.route_id,
+        title=req.title.strip(),
+        route_name=req.routeName.strip(),
+        journey_date=req.date,
+        distance_km=req.distanceKm,
+        duration_min=req.durationMin,
+        availability_pct=req.availabilityPct,
+        dead_zones_crossed=req.deadZonesCrossed,
+        mood=req.mood,
+        highlight=req.highlight.strip(),
+        notes=req.notes.strip(),
+        is_demo=False,
+    )
+    db.add(entry)
+    # Also update travel statistics safely
+    stats = db.query(TravelStatistics).filter(TravelStatistics.user_id == user.id).first()
+    if stats:
+        stats.total_distance_km = round((stats.total_distance_km or 0.0) + req.distanceKm, 1)
+        stats.total_journeys = (stats.total_journeys or 0) + 1
+        stats.completed_safely = (stats.completed_safely or 0) + 1
+    db.commit()
+    db.refresh(entry)
+    return _serialize_journey(entry)
+
+
+@app.delete("/api/journeys/{journey_id}")
+def delete_journey(journey_id: str, db: Session = Depends(get_db)):
+    entry = db.query(JourneyHistory).filter(JourneyHistory.id == journey_id).first()
+    if not entry:
+        raise HTTPException(status_code=404, detail="Journey entry not found")
+    db.delete(entry)
+    db.commit()
+    return {"deleted": True, "id": journey_id}
+
+
+@app.get("/api/checkins")
+def list_checkins(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    return (
+        db.query(JourneyCheckin)
+        .filter(JourneyCheckin.user_id == user.id)
+        .order_by(JourneyCheckin.created_at.desc())
+        .all()
+    )
+
+
+@app.post("/api/checkins", status_code=201)
+def create_checkin(req: CheckinCreate, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, req.user_id, authorization)
+    status = "sent" if req.hasConnectivity else "pending"
+    ci = JourneyCheckin(
+        id=f"chk-{uuid.uuid4().hex[:10]}",
+        user_id=user.id,
+        location_label=req.locationLabel,
+        location_source=req.locationSource,
+        status=status,
+        note=req.note,
+        timer_minutes=req.timerMinutes,
+        recipients_json=json.dumps(req.recipients),
+        is_demo=False,
+    )
+    db.add(ci)
+    db.commit()
+    db.refresh(ci)
+    return {"id": ci.id, "status": ci.status, "locationLabel": ci.location_label}
+
+
+# ---------------------------------------------------------------------------
+# Emergency SOS Records & Delivery Status (Honest Queue Handling)
+# ---------------------------------------------------------------------------
+@app.get("/api/emergency/alerts")
+def list_emergency_alerts(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    rows = (
+        db.query(EmergencySosRecord)
+        .filter(EmergencySosRecord.user_id == user.id)
+        .order_by(EmergencySosRecord.created_at.desc())
+        .all()
+    )
+    return [_serialize_sos(a) for a in rows]
+
+
+@app.post("/api/emergency/alerts", status_code=201)
+async def create_emergency_alert(
+    req: EmergencyAlertCreate,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    user = _resolve_user(db, req.user_id, authorization)
+
+    # HONESTY RULE: NEVER fabricate 'Delivered' or claim messages leave device during blackout!
+    if not req.has_connectivity or "Local Offline" in req.channel or req.channel == "local_queue":
+        status = "Pending"
+        effective_channel = "Local Offline Retry Queue"
+        honest_note = (
+            "Complete blackout detected — NO message can reach remote contacts without a signal path. "
+            "Stored in database queue for automatic retry when connectivity returns."
+        )
+    elif "Android Layer" in req.channel or req.channel in ("sms", "secondary_sim", "wifi_calling") or "Wi-Fi Calling" in req.channel:
+        status = "Pending"
+        effective_channel = req.channel
+        honest_note = "Native Android SMS / SIM hardware bridge required — queued honestly as Pending."
+    else:
+        status = "Sent"
+        effective_channel = req.channel
+        honest_note = "Recorded in database as Sent (NOT confirmed Delivered). Real receipt requires FCM/carrier API."
+
+    recips = req.recipients or ["Emergency Priority Contact"]
+    rec_id = f"sos-{uuid.uuid4().hex[:10]}"
+    record = EmergencySosRecord(
+        id=rec_id,
+        user_id=user.id,
+        event_type=req.event_type,
+        status=status,
+        channel=effective_channel,
+        location_label=req.location_label,
+        location_source=req.location_source,
+        accuracy_meters=req.accuracy_meters,
+        message=req.message,
+        recipients_json=json.dumps(recips),
+        attempts=1,
+        is_resolved=(req.event_type != "SOS"),
+        honest_note=honest_note,
+        is_demo=False,
+    )
+    db.add(record)
+    db.flush()
+
+    for rname in recips:
+        db.add(
+            EmergencyDeliveryStatus(
+                id=f"del-{uuid.uuid4().hex[:10]}",
+                sos_record_id=rec_id,
+                recipient_name=rname,
+                channel=effective_channel,
+                status=status,
+                attempt_number=1,
+                honest_note=honest_note,
+            )
+        )
+
+    # Mirror into legacy emergency_events table for backward compatibility
+    db.add(
+        EmergencyEvent(
+            id=f"ev-{uuid.uuid4().hex[:10]}",
+            user_id=user.id,
+            event_type=req.event_type.lower(),
+            status=status.lower(),
+            channel=effective_channel[:48],
+            location_label=req.location_label,
+            location_source=req.location_source,
+            accuracy_meters=req.accuracy_meters,
+            message=req.message,
+            attempts=1,
+            is_demo=False,
+        )
+    )
+
+    db.commit()
+    db.refresh(record)
+
+    await ws_manager.broadcast(
+        {
+            "type": "emergency_update",
+            "id": record.id,
+            "status": record.status,
+            "channel": record.channel,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+    return _serialize_sos(record)
+
+
+@app.post("/api/emergency/alerts/retry")
+def retry_pending_alerts(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    pending = (
+        db.query(EmergencySosRecord)
+        .filter(EmergencySosRecord.user_id == user.id, EmergencySosRecord.status.in_(["Pending", "Failed"]))
+        .all()
+    )
+    retried = 0
+    for rec in pending:
+        rec.status = "Sent"
+        rec.channel = "Mobile Internet"
+        rec.attempts = (rec.attempts or 1) + 1
+        rec.honest_note = "Retried over available data path (demo — awaiting real FCM/carrier delivery receipt)."
+        for ds in rec.delivery_statuses:
+            ds.status = "Sent"
+            ds.attempt_number = rec.attempts
+            ds.channel = "Mobile Internet"
+            ds.honest_note = rec.honest_note
+        retried += 1
+    db.commit()
+    return {"retried": retried}
+
+
+@app.put("/api/emergency/alerts/{alert_id}/resolve")
+def resolve_sos_alert(alert_id: str, db: Session = Depends(get_db)):
+    rec = db.query(EmergencySosRecord).filter(EmergencySosRecord.id == alert_id).first()
+    if not rec:
+        raise HTTPException(status_code=404, detail="Emergency record not found")
+    rec.is_resolved = True
+    db.commit()
+    db.refresh(rec)
+    return _serialize_sos(rec)
+
+
+# ---------------------------------------------------------------------------
+# Notifications CRUD
+# ---------------------------------------------------------------------------
+@app.get("/api/notifications")
+def list_notifications(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    rows = (
+        db.query(Notification)
+        .filter(Notification.user_id == user.id)
+        .order_by(Notification.created_at.desc())
+        .all()
+    )
+    return [_serialize_notification(n) for n in rows]
+
+
+@app.post("/api/notifications", status_code=201)
+def create_notification(req: NotificationCreate, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, req.user_id, authorization)
+    n = Notification(
+        id=f"nt-{uuid.uuid4().hex[:10]}",
+        user_id=user.id,
+        category=req.category,
+        title=req.title,
+        body=req.body,
+        severity=req.severity,
+        link=req.link,
+        is_read=False,
+        timestamp_label="Just now",
+        is_demo=False,
+    )
+    db.add(n)
+    db.commit()
+    db.refresh(n)
+    return _serialize_notification(n)
+
+
+@app.put("/api/notifications/{notif_id}/read")
+def mark_notification_read(notif_id: str, db: Session = Depends(get_db)):
+    n = db.query(Notification).filter(Notification.id == notif_id).first()
+    if not n:
+        raise HTTPException(status_code=404, detail="Notification not found")
+    n.is_read = True
+    db.commit()
+    return _serialize_notification(n)
+
+
+@app.put("/api/notifications/read-all")
+def mark_all_notifications_read(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    db.query(Notification).filter(Notification.user_id == user.id).update({"is_read": True})
+    db.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Achievements, Travel Memories, Postcards & Travel Stats
+# ---------------------------------------------------------------------------
+@app.get("/api/achievements")
+def list_achievements(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    return [_serialize_achievement(b) for b in db.query(Achievement).filter(Achievement.user_id == user.id).all()]
+
+
+@app.put("/api/achievements/{badge_id}")
+def update_achievement(badge_id: str, req: AchievementUpdate, db: Session = Depends(get_db)):
+    badge = db.query(Achievement).filter(Achievement.id == badge_id).first()
+    if not badge:
+        raise HTTPException(status_code=404, detail="Achievement not found")
+    if req.progress is not None:
+        badge.progress = min(badge.target, req.progress)
+    if req.unlocked is not None:
+        badge.unlocked = req.unlocked
+    if req.unlockedAt is not None:
+        badge.unlocked_at = req.unlockedAt
+    db.commit()
+    db.refresh(badge)
+    return _serialize_achievement(badge)
+
+
+@app.get("/api/memories")
+def list_memories(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    rows = db.query(TravelMemory).filter(TravelMemory.user_id == user.id).order_by(TravelMemory.created_at.desc()).all()
+    return [_serialize_memory(m) for m in rows]
+
+
+@app.post("/api/memories", status_code=201)
+def create_memory(req: MemoryCreate, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, req.user_id, authorization)
+    mem = TravelMemory(
+        id=f"mem-{uuid.uuid4().hex[:10]}",
+        user_id=user.id,
+        title=req.title.strip(),
+        location=req.location.strip(),
+        memory_date=req.date,
+        caption=req.caption,
+        palette_json=json.dumps(req.palette),
+        signal_tag=req.signalTag,
+        image_url=req.imageUrl,
+    )
+    db.add(mem)
+    db.commit()
+    db.refresh(mem)
+    return _serialize_memory(mem)
+
+
+@app.delete("/api/memories/{memory_id}")
+def delete_memory(memory_id: str, db: Session = Depends(get_db)):
+    mem = db.query(TravelMemory).filter(TravelMemory.id == memory_id).first()
+    if not mem:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    db.delete(mem)
+    db.commit()
+    return {"deleted": True, "id": memory_id}
+
+
+@app.get("/api/postcards")
+def list_postcards(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    rows = db.query(TravelPostcard).filter(TravelPostcard.user_id == user.id).order_by(TravelPostcard.created_at.desc()).all()
+    return [_serialize_postcard(p) for p in rows]
+
+
+@app.post("/api/postcards", status_code=201)
+def create_postcard(req: PostcardCreate, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, req.user_id, authorization)
+    pc = TravelPostcard(
+        id=f"pc-{uuid.uuid4().hex[:10]}",
+        user_id=user.id,
+        title=req.title.strip(),
+        route_label=req.route.strip(),
+        message=req.message.strip(),
+        stamp=req.stamp,
+        theme=req.theme,
+        distance_km=req.distanceKm,
+        safety_score=req.safetyScore,
+    )
+    db.add(pc)
+    db.commit()
+    db.refresh(pc)
+    return _serialize_postcard(pc)
+
+
+@app.get("/api/travel-stats")
+def get_travel_stats(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    stats = db.query(TravelStatistics).filter(TravelStatistics.user_id == user.id).first()
+    if not stats:
+        return {}
+    return {
+        "totalDistanceKm": stats.total_distance_km,
+        "totalJourneys": stats.total_journeys,
+        "avgAvailabilityPct": stats.avg_availability_pct,
+        "deadZonesDiscovered": stats.dead_zones_discovered,
+        "completedSafely": stats.completed_safely,
+        "weeklySummary": _safe_json_load(stats.weekly_summary_json, []),
+        "isDemo": bool(stats.is_demo),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Network Intelligence DB Tables (Operators, Coverage, Dead Zones, Signal History, Alerts)
+# ---------------------------------------------------------------------------
+@app.get("/api/operators")
+def list_operators(db: Session = Depends(get_db)):
+    rows = db.query(NetworkOperator).all()
+    return [
+        {
+            "operator": o.name,
+            "color": o.color_hex,
+            "avgSignalDbm": o.avg_signal_dbm,
+            "availabilityPct": o.availability_pct,
+            "hillReliability": o.hill_reliability_pct,
+            "avgSpeedMbps": o.avg_speed_mbps,
+            "latencyMs": o.latency_ms,
+            "deadZonesPer100km": o.dead_zones_per_100km,
+            "techMix": _safe_json_load(o.tech_mix_json, {}),
+            "isDemo": bool(o.is_demo),
+        }
+        for o in rows
+    ]
+
+
+@app.get("/api/coverage")
+def list_coverage_records(route_id: Optional[str] = None, db: Session = Depends(get_db)):
+    q = db.query(NetworkCoverageRecord)
+    if route_id:
+        q = q.filter(NetworkCoverageRecord.route_id == route_id)
+    return q.all()
+
+
+@app.get("/api/dead-zones")
+def list_dead_zones(route_id: Optional[str] = None, db: Session = Depends(get_db)):
+    q = db.query(NetworkDeadZone)
+    if route_id:
+        q = q.filter(NetworkDeadZone.route_id == route_id)
+    return q.all()
+
+
+@app.get("/api/signal-history")
+def list_signal_history(operator: Optional[str] = None, db: Session = Depends(get_db)):
+    q = db.query(SignalHistory)
+    if operator:
+        q = q.filter(SignalHistory.operator_name == operator)
+    return q.order_by(SignalHistory.km_marker.asc()).all()
+
+
+@app.get("/api/network-alerts")
+def list_network_alerts(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    user = _resolve_user(db, user_id, authorization)
+    return db.query(NetworkAlert).filter(NetworkAlert.user_id == user.id).order_by(NetworkAlert.created_at.desc()).all()
+
+
+# ---------------------------------------------------------------------------
+# Crowd-Sourced Community Measurements (privacy-minimized, consent required)
+# ---------------------------------------------------------------------------
+@app.get("/api/community/reports")
+def list_community_reports(operator: Optional[str] = None, db: Session = Depends(get_db)):
+    q = db.query(CommunityMeasurement)
+    if operator:
+        q = q.filter(CommunityMeasurement.operator == operator)
+    return [_serialize_community(r) for r in q.order_by(CommunityMeasurement.created_at.desc()).limit(100).all()]
+
+
+@app.post("/api/community/reports", status_code=201)
+def submit_community_report(req: CommunityReportCreate, db: Session = Depends(get_db)):
+    if not req.user_consented:
+        raise HTTPException(status_code=403, detail="Explicit user consent is required before collecting measurements.")
+    report = CommunityMeasurement(
+        id=f"cm-{uuid.uuid4().hex[:10]}",
+        contributor_alias=req.contributor_alias[:64],
+        operator=req.operator,
+        technology=req.technology,
+        signal_dbm=req.signal_dbm,
+        quality=req.quality,
+        throughput_mbps=req.throughput_mbps,
+        latency_ms=req.latency_ms,
+        packet_loss_pct=req.packet_loss_pct,
+        area_label=req.area_label.strip(),
+        approx_lat=round(req.approx_lat, 2),
+        approx_lng=round(req.approx_lng, 2),
+        data_quality=req.data_quality,
+        data_source="consented_user_report",
+        is_demo=False,
+    )
+    db.add(report)
+    db.commit()
+    db.refresh(report)
+    return _serialize_community(report)
+
+
+# ---------------------------------------------------------------------------
+# AI Model Prediction Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/api/model/metrics")
+def model_metrics():
+    return model.metrics
+
+
+@app.post("/api/predict/segment")
+def predict_segment(req: PredictRequest):
+    pred = model.predict(SegmentFeatures(**req.model_dump()))
+    return asdict(pred)
+
+
+@app.post("/api/predict/compare-operators")
+def compare_operators(req: PredictRequest):
+    return {
+        "gps_used": False,
+        "is_demo_model": True,
+        "results": model.compare_operators(SegmentFeatures(**req.model_dump())),
+    }
+
+
+@app.websocket("/ws/status")
+async def websocket_status(websocket: WebSocket):
+    await ws_manager.connect(websocket)
+    try:
+        while True:
+            data = await websocket.receive_text()
+            await websocket.send_json(
+                {
+                    "type": "ack",
+                    "echo": data,
+                    "server_time": datetime.now(timezone.utc).isoformat(),
+                    "gps_used": False,
+                }
+            )
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
