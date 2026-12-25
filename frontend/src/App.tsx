@@ -1,7 +1,10 @@
 import React from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { AuthProvider } from './context/AuthContext';
 import { AppProvider } from './context/AppContext';
 import { Layout } from './components/Layout';
+import { ProtectedRoute } from './components/ProtectedRoute';
+import { AuthPage } from './pages/auth/AuthPage';
 import { HomePage } from './pages/HomePage';
 import { ExplorePage } from './pages/ExplorePage';
 import { RoutePlannerPage } from './pages/network/RoutePlannerPage';
@@ -34,53 +37,69 @@ import { HelpSupportPage } from './pages/settings/HelpSupportPage';
 
 export function App() {
   return (
-    <AppProvider>
-      <BrowserRouter>
-        <Layout>
+    <AuthProvider>
+      <AppProvider>
+        <BrowserRouter>
           <Routes>
-            <Route path="/" element={<HomePage />} />
-            <Route path="/explore" element={<ExplorePage />} />
-            <Route path="/route-planner" element={<RoutePlannerPage />} />
-            <Route path="/safety" element={<SafetyCenterPage />} />
-            <Route path="/profile" element={<ProfilePage />} />
+            {/* Public authentication routes */}
+            <Route path="/login" element={<AuthPage initialMode="login" />} />
+            <Route path="/signup" element={<AuthPage initialMode="signup" />} />
 
-            {/* Network Intelligence */}
-            <Route path="/network-intelligence" element={<NetworkIntelligencePage />} />
-            <Route path="/network-analytics" element={<NetworkAnalyticsPage />} />
-            <Route path="/coverage-explorer" element={<CoverageExplorerPage />} />
-            <Route path="/operator-comparison" element={<OperatorComparisonPage />} />
-            <Route path="/dead-zones" element={<DeadZonesPage />} />
-            <Route path="/signal-recovery" element={<SignalRecoveryPage />} />
-            <Route path="/saved-routes" element={<SavedRoutesPage />} />
-            <Route path="/community-map" element={<CommunityMapPage />} />
+            {/* All existing application pages protected behind Supabase Auth */}
+            <Route
+              path="/*"
+              element={
+                <ProtectedRoute>
+                  <Layout>
+                    <Routes>
+                      <Route path="/" element={<HomePage />} />
+                      <Route path="/explore" element={<ExplorePage />} />
+                      <Route path="/route-planner" element={<RoutePlannerPage />} />
+                      <Route path="/safety" element={<SafetyCenterPage />} />
+                      <Route path="/profile" element={<ProfilePage />} />
 
-            {/* Safety & Communication */}
-            <Route path="/emergency-sos" element={<EmergencySosPage />} />
-            <Route path="/emergency-history" element={<EmergencyHistoryPage />} />
-            <Route path="/live-location" element={<LiveLocationPage />} />
-            <Route path="/trusted-contacts" element={<TrustedContactsPage />} />
+                      {/* Network Intelligence */}
+                      <Route path="/network-intelligence" element={<NetworkIntelligencePage />} />
+                      <Route path="/network-analytics" element={<NetworkAnalyticsPage />} />
+                      <Route path="/coverage-explorer" element={<CoverageExplorerPage />} />
+                      <Route path="/operator-comparison" element={<OperatorComparisonPage />} />
+                      <Route path="/dead-zones" element={<DeadZonesPage />} />
+                      <Route path="/signal-recovery" element={<SignalRecoveryPage />} />
+                      <Route path="/saved-routes" element={<SavedRoutesPage />} />
+                      <Route path="/community-map" element={<CommunityMapPage />} />
 
-            {/* Fun & Travel */}
-            <Route path="/journey-diary" element={<JourneyDiaryPage />} />
-            <Route path="/journey-reports" element={<JourneyReportsPage />} />
-            <Route path="/travel-stats" element={<TravelStatsPage />} />
-            <Route path="/achievements" element={<AchievementsPage />} />
-            <Route path="/route-challenges" element={<RouteChallengesPage />} />
-            <Route path="/digital-postcards" element={<DigitalPostcardsPage />} />
-            <Route path="/travel-memories" element={<TravelMemoriesPage />} />
+                      {/* Safety & Communication */}
+                      <Route path="/emergency-sos" element={<EmergencySosPage />} />
+                      <Route path="/emergency-history" element={<EmergencyHistoryPage />} />
+                      <Route path="/live-location" element={<LiveLocationPage />} />
+                      <Route path="/trusted-contacts" element={<TrustedContactsPage />} />
 
-            {/* Settings & Support */}
-            <Route path="/notifications" element={<NotificationsPage />} />
-            <Route path="/privacy-settings" element={<PrivacySettingsPage />} />
-            <Route path="/theme-settings" element={<ThemeSettingsPage />} />
-            <Route path="/account-settings" element={<AccountSettingsPage />} />
-            <Route path="/help-support" element={<HelpSupportPage />} />
+                      {/* Fun & Travel */}
+                      <Route path="/journey-diary" element={<JourneyDiaryPage />} />
+                      <Route path="/journey-reports" element={<JourneyReportsPage />} />
+                      <Route path="/travel-stats" element={<TravelStatsPage />} />
+                      <Route path="/achievements" element={<AchievementsPage />} />
+                      <Route path="/route-challenges" element={<RouteChallengesPage />} />
+                      <Route path="/digital-postcards" element={<DigitalPostcardsPage />} />
+                      <Route path="/travel-memories" element={<TravelMemoriesPage />} />
 
-            <Route path="*" element={<Navigate to="/" replace />} />
+                      {/* Settings & Support */}
+                      <Route path="/notifications" element={<NotificationsPage />} />
+                      <Route path="/privacy-settings" element={<PrivacySettingsPage />} />
+                      <Route path="/theme-settings" element={<ThemeSettingsPage />} />
+                      <Route path="/account-settings" element={<AccountSettingsPage />} />
+                      <Route path="/help-support" element={<HelpSupportPage />} />
+
+                      <Route path="*" element={<Navigate to="/" replace />} />
+                    </Routes>
+                  </Layout>
+                </ProtectedRoute>
+              }
+            />
           </Routes>
-        </Layout>
-      </BrowserRouter>
-    </AppProvider>
+        </BrowserRouter>
+      </AppProvider>
+    </AuthProvider>
   );
 }
 

@@ -10,6 +10,7 @@ import {
   INITIAL_POSTCARDS,
   INITIAL_ROUTES,
 } from '../data/mockData';
+import { useAuth } from './AuthContext';
 import { api } from '../services/api';
 import { buildCellLocationEstimate, ApproxLocationEstimate } from '../services/nativeBridge';
 import {
@@ -167,6 +168,7 @@ interface AppContextValue extends PersistedSlice {
 const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { user: authUser, session: authSession } = useAuth();
   const [state, setState] = useState<PersistedSlice>(loadState);
   const [unlockedToast, setUnlockedToast] = useState<AchievementBadge | null>(null);
   const [buddyOverride, setBuddyOverrideState] = useState<{ mood: NetBuddyMood; message?: string } | null>(null);
@@ -174,9 +176,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [dbConnected, setDbConnected] = useState(false);
   const [dbSyncError, setDbSyncError] = useState<string | null>(null);
 
-  // Hydrate existing UI state from the real FastAPI + SQLite/PostgreSQL database on startup.
-  // Keeps localStorage as offline cache when the backend is unavailable.
+  // Hydrate ONLY when authenticated via Supabase Auth (automatic demo login REMOVED).
+  // Clears cached private user data on sign-out so users never see another user's records.
   useEffect(() => {
+    if (!authUser || !authSession?.access_token) {
+      try {
+        localStorage.removeItem(STORAGE_KEY);
+      } catch {
+        // ignore storage errors
+      }
+      setState(DEFAULT_STATE);
+      return;
+    }
+
     let cancelled = false;
     api
       .bootstrap()
@@ -189,32 +201,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           profile: data.profile || prev.profile,
           privacy: data.privacy || prev.privacy,
           theme: data.theme || prev.theme,
-          contacts: data.contacts.length ? data.contacts : prev.contacts,
-          routes: data.routes.length ? data.routes : prev.routes,
-          diary: data.diary.length ? data.diary : prev.diary,
-          alerts: data.alerts.length ? data.alerts : prev.alerts,
-          notifications: data.notifications.length ? data.notifications : prev.notifications,
+          contacts: data.contacts,
+          routes: data.routes.length ? data.routes : DEFAULT_STATE.routes,
+          diary: data.diary,
+          alerts: data.alerts,
+          notifications: data.notifications,
           achievements: data.achievements.length ? data.achievements : prev.achievements,
-          memories: data.memories.length ? data.memories : prev.memories,
-          postcards: data.postcards.length ? data.postcards : prev.postcards,
-          communityReports: data.communityReports.length ? data.communityReports : prev.communityReports,
+          memories: data.memories,
+          postcards: data.postcards,
+          communityReports: data.communityReports,
           sim: {
             ...prev.sim,
             routeId: data.routes.some((r) => r.id === prev.sim.routeId)
               ? prev.sim.routeId
-              : data.routes[0]?.id || prev.sim.routeId,
+              : data.routes[0]?.id || DEFAULT_STATE.routes[0].id,
           },
         }));
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (cancelled) return;
         setDbConnected(false);
-        setDbSyncError('Backend offline — using local cached state.');
+        setDbSyncError(
+          `Could not load your account data: ${err instanceof Error ? err.message : 'Backend unreachable'}`,
+        );
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [authUser?.id, authSession?.access_token]);
 
   const syncWrite = (promise: Promise<unknown>, label: string) => {
     promise
