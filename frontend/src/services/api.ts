@@ -22,6 +22,8 @@ import {
   UserProfile,
 } from '../types';
 
+import { supabase } from '../lib/supabase';
+
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '/api';
 const TOKEN_KEY = 'netbridge_auth_token';
 
@@ -42,8 +44,20 @@ export function setAuthToken(token: string | null): void {
   }
 }
 
+async function resolveBearerToken(): Promise<string | null> {
+  if (supabase) {
+    try {
+      const { data } = await supabase.auth.getSession();
+      if (data.session?.access_token) return data.session.access_token;
+    } catch {
+      // fall through
+    }
+  }
+  return getAuthToken();
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const token = getAuthToken();
+  const token = await resolveBearerToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((options.headers as Record<string, string>) || {}),

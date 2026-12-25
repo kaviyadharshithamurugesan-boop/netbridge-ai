@@ -505,7 +505,10 @@ def seed_database() -> dict:
             seeded_counts["network_operators"] = len(OPERATORS_SEED)
 
         # 2. Demo User + Profile + Privacy + Theme + Stats
-        user = db.query(UserAccount).filter(UserAccount.email == DEMO_USER_EMAIL).first()
+        # Lookup order: first by DEMO_USER_ID, then by DEMO_USER_EMAIL; create only if neither exists.
+        user = db.query(UserAccount).filter(UserAccount.id == DEMO_USER_ID).first()
+        if not user:
+            user = db.query(UserAccount).filter(UserAccount.email == DEMO_USER_EMAIL).first()
         if not user:
             user = UserAccount(
                 id=DEMO_USER_ID,

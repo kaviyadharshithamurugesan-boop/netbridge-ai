@@ -1,22 +1,31 @@
 import React from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   Award,
   BookOpen,
   HelpCircle,
   Lock,
+  LogOut,
   Palette,
   Settings,
   ShieldCheck,
   Users,
 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import { useApp } from '../../context/AppContext';
 import { NetBuddyCard } from '../../components/NetBuddy';
 import { SectionHeader } from '../../components/ui/Primitives';
 
 export const ProfilePage: React.FC = () => {
+  const { signOut } = useAuth();
+  const navigate = useNavigate();
   const { profile, contacts, diary, achievements, routes } = useApp();
   const unlocked = achievements.filter((a) => a.unlocked).length;
+
+  const handleSignOut = async () => {
+    await signOut();
+    navigate('/login', { replace: true });
+  };
 
   return (
     <div className="space-y-6">
@@ -39,9 +48,19 @@ export const ProfilePage: React.FC = () => {
             </p>
           </div>
         </div>
-        <Link to="/account-settings" className="rounded-full bg-teal-muted px-4 py-2 text-xs font-bold text-white">
-          Edit Profile
-        </Link>
+        <div className="flex items-center gap-2">
+          <Link to="/account-settings" className="rounded-full bg-teal-muted px-4 py-2 text-xs font-bold text-white">
+            Edit Profile
+          </Link>
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="inline-flex items-center gap-1.5 rounded-full border border-sage-400/30 bg-white px-4 py-2 text-xs font-bold text-ink-soft transition hover:bg-coral-soft hover:text-coral-deep"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            Sign Out
+          </button>
+        </div>
       </div>
 
       <NetBuddyCard

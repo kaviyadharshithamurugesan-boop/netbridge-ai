@@ -3,6 +3,7 @@ import { Link, useLocation } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Activity,
+  AlertTriangle,
   Award,
   BarChart3,
   Bell,
@@ -122,6 +123,8 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     theme,
     unlockedToast,
     dismissToast,
+    dbSyncError,
+    dismissDbSyncError,
   } = useApp();
 
   const isSosPage = location.pathname === '/emergency-sos';
@@ -151,6 +154,27 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           <Link to="/help-support" className="underline decoration-teal-muted/50 underline-offset-2 hover:text-teal-deep">
             View implementation matrix
           </Link>
+        </div>
+      )}
+
+      {/* Database Sync Error Banner (shown only when backend sync fails) */}
+      {dbSyncError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-coral/30 bg-coral-soft px-4 py-2 text-[11px] font-medium text-coral-deep"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 flex-shrink-0" />
+            <span>{dbSyncError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={dismissDbSyncError}
+            className="rounded-full p-1 text-coral-deep transition hover:bg-coral/15"
+            aria-label="Dismiss database sync warning"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 

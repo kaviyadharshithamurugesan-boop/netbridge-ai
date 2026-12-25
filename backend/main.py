@@ -34,7 +34,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from config import CORS_ORIGINS, DATABASE_URL, DEMO_USER_EMAIL
+from config import CORS_ORIGINS, DATABASE_URL, DEMO_USER_EMAIL, SUPABASE_URL
 from database import (
     Achievement,
     CommunityMeasurement,
@@ -64,7 +64,13 @@ from database import (
 )
 from migrations import run_migrations
 from ml.pipeline import NetworkCoverageModel, SegmentFeatures
-from security import create_access_token, decode_access_token, hash_password, verify_password
+from security import (
+    create_access_token,
+    decode_access_token,
+    hash_password,
+    verify_password,
+    verify_supabase_token,
+)
 from seed import DEMO_USER_ID, seed_database
 
 model = NetworkCoverageModel()
@@ -348,28 +354,96 @@ def _serialize_theme(t: Optional[UserThemeSettings]) -> dict:
     }
 
 
+def _provision_supabase_user(db: Session, uid: str, email: str) -> UserAccount:
+    """
+    Create isolated private records for a newly verified Supabase Auth user.
+    NEVER modifies, overwrites, or deletes existing rows such as `usr-demo-kaviya`.
+    """
+    user = db.query(UserAccount).filter(UserAccount.id == uid).first()
+    if user:
+        return user
+
+    safe_email = email or f"{uid}@supabase.user"
+    # Prevent unique-email collision with any pre-existing legacy/demo account
+    existing_email = db.query(UserAccount).filter(UserAccount.email == safe_email).first()
+    if existing_email:
+        safe_email = f"{uid}.{safe_email}"
+
+    display = safe_email.split("@")[0].replace(".", " ").replace("_", " ").title()[:80] or "Explorer"
+    user = UserAccount(
+        id=uid,
+        display_name=display,
+        email=safe_email,
+        password_hash="supabase_auth_managed",
+        preferred_operator="Airtel",
+        is_demo_account=False,
+    )
+    db.add(user)
+    db.flush()
+    db.add(UserProfile(id=f"prof-{uid}", user_id=uid, preferred_operator="Airtel", secondary_operator="BSNL"))
+    db.add(UserPrivacySettings(id=f"priv-{uid}", user_id=uid))
+    db.add(UserThemeSettings(id=f"thm-{uid}", user_id=uid))
+    db.add(TravelStatistics(id=f"stat-{uid}", user_id=uid, is_demo=False))
+
+    starter_badges = [
+        ("first_journey", "First Journey", "Completed your very first mapped safe journey with NetBridge AI.", "Milestones", 0, 1, "compass"),
+        ("safe_traveller", "Safe Traveller", "Configured 3+ trusted contacts and finished 5 check-in journeys.", "Safety", 0, 5, "shield"),
+        ("route_explorer", "Route Explorer", "Compared alternative hill routes to minimize dead-zone risk.", "Navigation", 0, 5, "route"),
+        ("network_explorer", "Network Explorer", "Contributed 5 privacy-safe approximate network measurements.", "Community", 0, 5, "radio"),
+        ("travel_master", "Travel Master", "Logged 500 km of mindful, safety-aware travel with NetBuddy.", "Mastery", 0, 500, "crown"),
+    ]
+    for key, title, desc, cat, prog, target, icon in starter_badges:
+        db.add(
+            Achievement(
+                id=f"bd-{uid[:8]}-{key}",
+                user_id=uid,
+                badge_key=key,
+                title=title,
+                description=desc,
+                category=cat,
+                progress=prog,
+                target=target,
+                unlocked=False,
+                unlocked_at=None,
+                icon=icon,
+            )
+        )
+    db.commit()
+    db.refresh(user)
+    return user
+
+
 def _resolve_user(
     db: Session,
-    user_id: Optional[str] = None,
+    _user_id: Optional[str] = None,
     authorization: Optional[str] = None,
 ) -> UserAccount:
-    """Resolve authenticated user from Bearer JWT if provided, else fallback to user_id / demo user."""
-    if authorization and authorization.startswith("Bearer "):
-        token = authorization[7:].strip()
-        payload = decode_access_token(token)
-        if payload and payload.get("sub"):
-            user = db.query(UserAccount).filter(UserAccount.id == payload["sub"]).first()
-            if user:
-                return user
-        raise HTTPException(status_code=401, detail="Invalid or expired authentication token")
+    """
+    Strictly require a valid Bearer JWT (Supabase JWKS token or backend-signed JWT).
+    The automatic unauthenticated DEMO_USER_ID fallback has been REMOVED so every
+    private endpoint returns 401 when unauthenticated and isolates users cleanly.
+    """
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required")
 
-    target_id = user_id or DEMO_USER_ID
-    user = db.query(UserAccount).filter(UserAccount.id == target_id).first()
-    if not user:
-        user = db.query(UserAccount).filter(UserAccount.email == DEMO_USER_EMAIL).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-    return user
+    token = authorization[7:].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Authentication token missing")
+
+    # 1. Verify Supabase Auth access JWT via JWKS (RS256/ES256/EdDSA)
+    if SUPABASE_URL:
+        sb_claims = verify_supabase_token(token)
+        if sb_claims and sb_claims.get("sub"):
+            return _provision_supabase_user(db, sb_claims["sub"], sb_claims.get("email", ""))
+
+    # 2. Fallback: verify backend-signed HS256 JWT (strict signature & expiry check)
+    payload = decode_access_token(token)
+    if payload and payload.get("sub"):
+        user = db.query(UserAccount).filter(UserAccount.id == payload["sub"]).first()
+        if user:
+            return user
+
+    raise HTTPException(status_code=401, detail="Invalid or expired authentication token")
 
 
 # ---------------------------------------------------------------------------
@@ -576,6 +650,7 @@ def health(db: Session = Depends(get_db)):
         "service": "NetBridge AI API",
         "database_type": "SQLite" if is_sqlite else "PostgreSQL",
         "database_connected": connected,
+        "auth_mode": "supabase_jwt" if SUPABASE_URL else "local_jwt",
         "gps_used": False,
         "counts": {
             "users": db.query(UserAccount).count(),
@@ -735,11 +810,11 @@ def login_user(req: LoginRequest, db: Session = Depends(get_db)):
 
 
 @app.delete("/api/users/{user_id}")
-def delete_account(user_id: str, db: Session = Depends(get_db)):
-    user = db.query(UserAccount).filter(UserAccount.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-    db.delete(user)
+def delete_account(user_id: str, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    auth_user = _resolve_user(db, None, authorization)
+    if auth_user.id != user_id:
+        raise HTTPException(status_code=403, detail="Forbidden: cannot delete another user's account")
+    db.delete(auth_user)
     db.commit()
     return {"deleted": True, "user_id": user_id}
 
@@ -859,10 +934,13 @@ def update_theme(req: ThemeUpdate, user_id: Optional[str] = None, authorization:
 # Trusted Contacts CRUD
 # ---------------------------------------------------------------------------
 @app.get("/api/contacts/{user_id}")
-def list_contacts_by_user(user_id: str, db: Session = Depends(get_db)):
+def list_contacts_by_user(user_id: str, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    auth_user = _resolve_user(db, None, authorization)
+    if auth_user.id != user_id:
+        raise HTTPException(status_code=403, detail="Forbidden: cannot access another user's contacts")
     rows = (
         db.query(TrustedContact)
-        .filter(TrustedContact.user_id == user_id)
+        .filter(TrustedContact.user_id == auth_user.id)
         .order_by(TrustedContact.priority.asc(), TrustedContact.created_at.asc())
         .all()
     )
@@ -872,7 +950,13 @@ def list_contacts_by_user(user_id: str, db: Session = Depends(get_db)):
 @app.get("/api/contacts")
 def list_contacts(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
     user = _resolve_user(db, user_id, authorization)
-    return list_contacts_by_user(user.id, db)
+    rows = (
+        db.query(TrustedContact)
+        .filter(TrustedContact.user_id == user.id)
+        .order_by(TrustedContact.priority.asc(), TrustedContact.created_at.asc())
+        .all()
+    )
+    return [_serialize_contact(c) for c in rows]
 
 
 @app.post("/api/contacts", status_code=201)
@@ -897,8 +981,9 @@ def create_contact(req: ContactCreate, authorization: Optional[str] = Header(Non
 
 
 @app.put("/api/contacts/{contact_id}")
-def update_contact(contact_id: str, req: ContactUpdate, db: Session = Depends(get_db)):
-    contact = db.query(TrustedContact).filter(TrustedContact.id == contact_id).first()
+def update_contact(contact_id: str, req: ContactUpdate, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    auth_user = _resolve_user(db, None, authorization)
+    contact = db.query(TrustedContact).filter(TrustedContact.id == contact_id, TrustedContact.user_id == auth_user.id).first()
     if not contact:
         raise HTTPException(status_code=404, detail="Trusted contact not found")
     if req.name is not None:
@@ -923,8 +1008,9 @@ def update_contact(contact_id: str, req: ContactUpdate, db: Session = Depends(ge
 
 
 @app.delete("/api/contacts/{contact_id}")
-def delete_contact(contact_id: str, db: Session = Depends(get_db)):
-    contact = db.query(TrustedContact).filter(TrustedContact.id == contact_id).first()
+def delete_contact(contact_id: str, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    auth_user = _resolve_user(db, None, authorization)
+    contact = db.query(TrustedContact).filter(TrustedContact.id == contact_id, TrustedContact.user_id == auth_user.id).first()
     if not contact:
         raise HTTPException(status_code=404, detail="Trusted contact not found")
     db.delete(contact)
@@ -936,10 +1022,13 @@ def delete_contact(contact_id: str, db: Session = Depends(get_db)):
 # Saved Routes CRUD
 # ---------------------------------------------------------------------------
 @app.get("/api/routes/{user_id}")
-def list_routes_by_user(user_id: str, db: Session = Depends(get_db)):
+def list_routes_by_user(user_id: str, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    auth_user = _resolve_user(db, None, authorization)
+    if auth_user.id != user_id:
+        raise HTTPException(status_code=403, detail="Forbidden: cannot access another user's routes")
     rows = (
         db.query(SavedRoute)
-        .filter(SavedRoute.user_id == user_id)
+        .filter(SavedRoute.user_id == auth_user.id)
         .order_by(SavedRoute.created_at.desc())
         .all()
     )
@@ -949,7 +1038,13 @@ def list_routes_by_user(user_id: str, db: Session = Depends(get_db)):
 @app.get("/api/routes")
 def list_routes(user_id: Optional[str] = None, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
     user = _resolve_user(db, user_id, authorization)
-    return list_routes_by_user(user.id, db)
+    rows = (
+        db.query(SavedRoute)
+        .filter(SavedRoute.user_id == user.id)
+        .order_by(SavedRoute.created_at.desc())
+        .all()
+    )
+    return [_serialize_route(r) for r in rows]
 
 
 @app.post("/api/routes", status_code=201)
@@ -982,8 +1077,9 @@ def create_route(req: RouteCreate, authorization: Optional[str] = Header(None), 
 
 
 @app.put("/api/routes/{route_id}")
-def update_route(route_id: str, req: RouteUpdate, db: Session = Depends(get_db)):
-    route = db.query(SavedRoute).filter(SavedRoute.id == route_id).first()
+def update_route(route_id: str, req: RouteUpdate, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    auth_user = _resolve_user(db, None, authorization)
+    route = db.query(SavedRoute).filter(SavedRoute.id == route_id, SavedRoute.user_id == auth_user.id).first()
     if not route:
         raise HTTPException(status_code=404, detail="Route not found")
     if req.saved is not None:
@@ -998,8 +1094,9 @@ def update_route(route_id: str, req: RouteUpdate, db: Session = Depends(get_db))
 
 
 @app.delete("/api/routes/{route_id}")
-def delete_route(route_id: str, db: Session = Depends(get_db)):
-    route = db.query(SavedRoute).filter(SavedRoute.id == route_id).first()
+def delete_route(route_id: str, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    auth_user = _resolve_user(db, None, authorization)
+    route = db.query(SavedRoute).filter(SavedRoute.id == route_id, SavedRoute.user_id == auth_user.id).first()
     if not route:
         raise HTTPException(status_code=404, detail="Route not found")
     db.delete(route)
@@ -1054,8 +1151,9 @@ def create_journey(req: JourneyCreate, authorization: Optional[str] = Header(Non
 
 
 @app.delete("/api/journeys/{journey_id}")
-def delete_journey(journey_id: str, db: Session = Depends(get_db)):
-    entry = db.query(JourneyHistory).filter(JourneyHistory.id == journey_id).first()
+def delete_journey(journey_id: str, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    auth_user = _resolve_user(db, None, authorization)
+    entry = db.query(JourneyHistory).filter(JourneyHistory.id == journey_id, JourneyHistory.user_id == auth_user.id).first()
     if not entry:
         raise HTTPException(status_code=404, detail="Journey entry not found")
     db.delete(entry)
@@ -1226,8 +1324,9 @@ def retry_pending_alerts(user_id: Optional[str] = None, authorization: Optional[
 
 
 @app.put("/api/emergency/alerts/{alert_id}/resolve")
-def resolve_sos_alert(alert_id: str, db: Session = Depends(get_db)):
-    rec = db.query(EmergencySosRecord).filter(EmergencySosRecord.id == alert_id).first()
+def resolve_sos_alert(alert_id: str, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    auth_user = _resolve_user(db, None, authorization)
+    rec = db.query(EmergencySosRecord).filter(EmergencySosRecord.id == alert_id, EmergencySosRecord.user_id == auth_user.id).first()
     if not rec:
         raise HTTPException(status_code=404, detail="Emergency record not found")
     rec.is_resolved = True
@@ -1273,8 +1372,9 @@ def create_notification(req: NotificationCreate, authorization: Optional[str] = 
 
 
 @app.put("/api/notifications/{notif_id}/read")
-def mark_notification_read(notif_id: str, db: Session = Depends(get_db)):
-    n = db.query(Notification).filter(Notification.id == notif_id).first()
+def mark_notification_read(notif_id: str, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    auth_user = _resolve_user(db, None, authorization)
+    n = db.query(Notification).filter(Notification.id == notif_id, Notification.user_id == auth_user.id).first()
     if not n:
         raise HTTPException(status_code=404, detail="Notification not found")
     n.is_read = True
@@ -1300,8 +1400,9 @@ def list_achievements(user_id: Optional[str] = None, authorization: Optional[str
 
 
 @app.put("/api/achievements/{badge_id}")
-def update_achievement(badge_id: str, req: AchievementUpdate, db: Session = Depends(get_db)):
-    badge = db.query(Achievement).filter(Achievement.id == badge_id).first()
+def update_achievement(badge_id: str, req: AchievementUpdate, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    auth_user = _resolve_user(db, None, authorization)
+    badge = db.query(Achievement).filter(Achievement.id == badge_id, Achievement.user_id == auth_user.id).first()
     if not badge:
         raise HTTPException(status_code=404, detail="Achievement not found")
     if req.progress is not None:
@@ -1343,8 +1444,9 @@ def create_memory(req: MemoryCreate, authorization: Optional[str] = Header(None)
 
 
 @app.delete("/api/memories/{memory_id}")
-def delete_memory(memory_id: str, db: Session = Depends(get_db)):
-    mem = db.query(TravelMemory).filter(TravelMemory.id == memory_id).first()
+def delete_memory(memory_id: str, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    auth_user = _resolve_user(db, None, authorization)
+    mem = db.query(TravelMemory).filter(TravelMemory.id == memory_id, TravelMemory.user_id == auth_user.id).first()
     if not mem:
         raise HTTPException(status_code=404, detail="Memory not found")
     db.delete(mem)
@@ -1461,7 +1563,8 @@ def list_community_reports(operator: Optional[str] = None, db: Session = Depends
 
 
 @app.post("/api/community/reports", status_code=201)
-def submit_community_report(req: CommunityReportCreate, db: Session = Depends(get_db)):
+def submit_community_report(req: CommunityReportCreate, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    _resolve_user(db, None, authorization)
     if not req.user_consented:
         raise HTTPException(status_code=403, detail="Explicit user consent is required before collecting measurements.")
     report = CommunityMeasurement(

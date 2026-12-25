@@ -10,6 +10,7 @@ import {
   INITIAL_POSTCARDS,
   INITIAL_ROUTES,
 } from '../data/mockData';
+import { useAuth } from './AuthContext';
 import { api } from '../services/api';
 import { buildCellLocationEstimate, ApproxLocationEstimate } from '../services/nativeBridge';
 import {
@@ -32,7 +33,9 @@ import {
   UserProfile,
 } from '../types';
 
-const STORAGE_KEY = 'netbridge_ai_state_v1';
+const LEGACY_STORAGE_KEY = 'netbridge_ai_state_v1';
+const getStorageKey = (userId: string) => `netbridge_ai_state_v2_${userId}`;
+const DEMO_EMAIL = 'kaviya.explorer@netbridge.demo';
 
 interface PersistedSlice {
   routes: PlannedRoute[];
@@ -77,14 +80,14 @@ const DEFAULT_STATE: PersistedSlice = {
     shareApproximateOnly: true,
   },
   profile: {
-    name: 'Kaviya',
-    email: 'kaviya.explorer@netbridge.demo',
-    homeBase: 'Coimbatore, Tamil Nadu',
+    name: 'Explorer',
+    email: '',
+    homeBase: '',
     preferredOperator: 'Airtel',
     secondaryOperator: 'BSNL',
-    bloodGroup: 'O+',
-    emergencyNote: 'Prefers family notified before crossing Western Ghats dead zones.',
-    medicalAllergies: 'None reported',
+    bloodGroup: '',
+    emergencyNote: '',
+    medicalAllergies: '',
     batteryPct: 78,
   },
   sim: {
@@ -99,21 +102,61 @@ const DEFAULT_STATE: PersistedSlice = {
   },
 };
 
-function loadState(): PersistedSlice {
+function buildAuthProfile(authUser: {
+  email?: string;
+  user_metadata?: Record<string, unknown>;
+}): UserProfile {
+  const rawEmail = (authUser.email || '').trim();
+  const metaName =
+    typeof authUser.user_metadata?.display_name === 'string'
+      ? authUser.user_metadata.display_name.trim()
+      : typeof authUser.user_metadata?.full_name === 'string'
+        ? authUser.user_metadata.full_name.trim()
+        : '';
+  const fallbackName = rawEmail
+    ? rawEmail
+        .split('@')[0]
+        .replace(/[._-]+/g, ' ')
+        .replace(/\b\w/g, (c) => c.toUpperCase())
+    : 'Explorer';
+  return {
+    ...DEFAULT_STATE.profile,
+    name: metaName || fallbackName,
+    email: rawEmail,
+  };
+}
+
+function loadStateForUser(userId: string, fallbackProfile: UserProfile): PersistedSlice {
+  const base: PersistedSlice = { ...DEFAULT_STATE, profile: fallbackProfile };
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_STATE;
+    const raw = localStorage.getItem(getStorageKey(userId));
+    if (!raw) return base;
     const parsed = JSON.parse(raw) as Partial<PersistedSlice>;
+    const cachedProfile: Partial<UserProfile> = parsed.profile || {};
+    const safeCachedEmail =
+      cachedProfile.email &&
+      (cachedProfile.email.toLowerCase() !== DEMO_EMAIL || fallbackProfile.email.toLowerCase() === DEMO_EMAIL)
+        ? cachedProfile.email
+        : fallbackProfile.email;
+    const safeCachedName =
+      cachedProfile.name && cachedProfile.name.trim()
+        ? cachedProfile.name
+        : fallbackProfile.name;
     return {
-      ...DEFAULT_STATE,
+      ...base,
       ...parsed,
       theme: { ...DEFAULT_STATE.theme, ...(parsed.theme || {}) },
       privacy: { ...DEFAULT_STATE.privacy, ...(parsed.privacy || {}) },
-      profile: { ...DEFAULT_STATE.profile, ...(parsed.profile || {}) },
+      profile: {
+        ...fallbackProfile,
+        ...cachedProfile,
+        name: safeCachedName,
+        email: safeCachedEmail,
+      },
       sim: { ...DEFAULT_STATE.sim, ...(parsed.sim || {}) },
     };
   } catch {
-    return DEFAULT_STATE;
+    return base;
   }
 }
 
@@ -131,6 +174,7 @@ interface AppContextValue extends PersistedSlice {
   dismissToast: () => void;
   dbConnected: boolean;
   dbSyncError: string | null;
+  dismissDbSyncError: () => void;
 
   // Actions
   setSimSegment: (index: number) => void;
@@ -159,7 +203,7 @@ interface AppContextValue extends PersistedSlice {
   markAllNotificationsRead: () => void;
   updateTheme: (patch: Partial<ThemeSettings>) => void;
   updatePrivacy: (patch: Partial<PrivacySettings>) => void;
-  updateProfile: (patch: Partial<UserProfile>) => void;
+  updateProfile: (patch: Partial<UserProfile>) => Promise<{ ok: boolean; error?: string }>;
   resetAllData: () => void;
   setBuddyOverride: (mood: NetBuddyMood | null, message?: string) => void;
 }
@@ -167,16 +211,36 @@ interface AppContextValue extends PersistedSlice {
 const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, setState] = useState<PersistedSlice>(loadState);
+  const { user: authUser, session: authSession } = useAuth();
+  const [state, setState] = useState<PersistedSlice>(DEFAULT_STATE);
+  const [hydratedForUserId, setHydratedForUserId] = useState<string | null>(null);
   const [unlockedToast, setUnlockedToast] = useState<AchievementBadge | null>(null);
   const [buddyOverride, setBuddyOverrideState] = useState<{ mood: NetBuddyMood; message?: string } | null>(null);
   const [manualCheckpointAt, setManualCheckpointAt] = useState<string | null>(null);
   const [dbConnected, setDbConnected] = useState(false);
   const [dbSyncError, setDbSyncError] = useState<string | null>(null);
 
-  // Hydrate existing UI state from the real FastAPI + SQLite/PostgreSQL database on startup.
-  // Keeps localStorage as offline cache when the backend is unavailable.
+  // Hydrate ONLY when authenticated via Supabase Auth (automatic demo login REMOVED).
+  // Isolates localStorage by authenticated user ID so accounts can never leak into each other.
   useEffect(() => {
+    try {
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+
+    if (!authUser || !authSession?.access_token) {
+      setHydratedForUserId(null);
+      setDbConnected(false);
+      setDbSyncError(null);
+      setState(DEFAULT_STATE);
+      return;
+    }
+
+    const authProfile = buildAuthProfile(authUser);
+    setState(loadStateForUser(authUser.id, authProfile));
+    setHydratedForUserId(authUser.id);
+
     let cancelled = false;
     api
       .bootstrap()
@@ -186,35 +250,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setDbSyncError(null);
         setState((prev) => ({
           ...prev,
-          profile: data.profile || prev.profile,
+          profile: data.profile
+            ? {
+                ...authProfile,
+                ...data.profile,
+                name: data.profile.name?.trim() || authProfile.name,
+                email: data.profile.email?.trim() || authProfile.email,
+              }
+            : authProfile,
           privacy: data.privacy || prev.privacy,
           theme: data.theme || prev.theme,
-          contacts: data.contacts.length ? data.contacts : prev.contacts,
-          routes: data.routes.length ? data.routes : prev.routes,
-          diary: data.diary.length ? data.diary : prev.diary,
-          alerts: data.alerts.length ? data.alerts : prev.alerts,
-          notifications: data.notifications.length ? data.notifications : prev.notifications,
+          contacts: data.contacts,
+          routes: data.routes.length ? data.routes : DEFAULT_STATE.routes,
+          diary: data.diary,
+          alerts: data.alerts,
+          notifications: data.notifications,
           achievements: data.achievements.length ? data.achievements : prev.achievements,
-          memories: data.memories.length ? data.memories : prev.memories,
-          postcards: data.postcards.length ? data.postcards : prev.postcards,
-          communityReports: data.communityReports.length ? data.communityReports : prev.communityReports,
+          memories: data.memories,
+          postcards: data.postcards,
+          communityReports: data.communityReports,
           sim: {
             ...prev.sim,
             routeId: data.routes.some((r) => r.id === prev.sim.routeId)
               ? prev.sim.routeId
-              : data.routes[0]?.id || prev.sim.routeId,
+              : data.routes[0]?.id || DEFAULT_STATE.routes[0].id,
           },
         }));
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (cancelled) return;
         setDbConnected(false);
-        setDbSyncError('Backend offline — using local cached state.');
+        setDbSyncError(
+          `Database sync unavailable (${err instanceof Error ? err.message : 'backend unreachable'}). Showing your Supabase account locally until the backend responds.`,
+        );
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [authUser?.id, authSession?.access_token]);
 
   const syncWrite = (promise: Promise<unknown>, label: string) => {
     promise
@@ -228,12 +301,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   useEffect(() => {
+    if (!authUser?.id || hydratedForUserId !== authUser.id) return;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      localStorage.setItem(getStorageKey(authUser.id), JSON.stringify(state));
     } catch {
       // Storage quota full — ignore gracefully
     }
-  }, [state]);
+  }, [state, authUser?.id, hydratedForUserId]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = state.theme.palette;
@@ -847,14 +921,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     syncWrite(api.updatePrivacy(patch), 'privacy settings');
   };
 
-  const updateProfile = (patch: Partial<UserProfile>) => {
+  const updateProfile = async (patch: Partial<UserProfile>): Promise<{ ok: boolean; error?: string }> => {
     setState((prev) => ({ ...prev, profile: { ...prev.profile, ...patch } }));
-    syncWrite(api.updateProfile(patch), 'profile');
+    try {
+      const saved = await api.updateProfile(patch);
+      setDbConnected(true);
+      setDbSyncError(null);
+      setState((prev) => ({ ...prev, profile: { ...prev.profile, ...saved } }));
+      return { ok: true };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Database unreachable';
+      setDbConnected(false);
+      setDbSyncError(`Could not save profile to database: ${msg}`);
+      return { ok: false, error: msg };
+    }
   };
 
   const resetAllData = () => {
-    localStorage.removeItem(STORAGE_KEY);
-    setState(DEFAULT_STATE);
+    try {
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+      if (authUser?.id) {
+        localStorage.removeItem(getStorageKey(authUser.id));
+      }
+    } catch {
+      // ignore storage errors
+    }
+    setState(authUser ? { ...DEFAULT_STATE, profile: buildAuthProfile(authUser) } : DEFAULT_STATE);
   };
 
   const setBuddyOverride = (mood: NetBuddyMood | null, message?: string) => {
@@ -879,6 +971,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         dismissToast: () => setUnlockedToast(null),
         dbConnected,
         dbSyncError,
+        dismissDbSyncError: () => setDbSyncError(null),
         setSimSegment,
         setActiveRouteId,
         toggleOfflineMode,
