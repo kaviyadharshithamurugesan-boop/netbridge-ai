@@ -13,8 +13,12 @@ interface AuthContextValue {
   session: Session | null;
   loading: boolean;
   configured: boolean;
+  isPasswordRecovery: boolean;
   signIn: (email: string, password: string) => Promise<AuthResult>;
   signUp: (email: string, password: string, fullName: string) => Promise<AuthResult>;
+  resetPasswordForEmail: (email: string) => Promise<AuthResult>;
+  updatePassword: (newPassword: string) => Promise<AuthResult>;
+  clearPasswordRecovery: () => void;
   signOut: () => Promise<void>;
 }
 
@@ -23,6 +27,7 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState<boolean>(isSupabaseConfigured);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(false);
 
   useEffect(() => {
     if (!supabase) {
@@ -42,9 +47,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    } = supabase.auth.onAuthStateChange((event, nextSession) => {
       setSession(nextSession);
       setAuthToken(nextSession?.access_token ?? null);
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true);
+      } else if (event === 'SIGNED_OUT') {
+        setIsPasswordRecovery(false);
+      }
       setLoading(false);
     });
 
@@ -68,6 +78,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (data.session?.access_token) {
       setAuthToken(data.session.access_token);
     }
+    setIsPasswordRecovery(false);
     return { error: null };
   };
 
@@ -97,9 +108,34 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { error: null, needsEmailVerification: false };
   };
 
+  const resetPasswordForEmail = async (email: string): Promise<AuthResult> => {
+    if (!supabase) {
+      return { error: 'Supabase Authentication is not configured yet. Please check environment variables.' };
+    }
+    const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), {
+      redirectTo: `${window.location.origin}/reset-password`,
+    });
+    if (error) {
+      return { error: error.message };
+    }
+    return { error: null };
+  };
+
+  const updatePassword = async (newPassword: string): Promise<AuthResult> => {
+    if (!supabase) {
+      return { error: 'Supabase Authentication is not configured yet. Please check environment variables.' };
+    }
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    if (error) {
+      return { error: error.message };
+    }
+    return { error: null };
+  };
+
   const signOut = async () => {
     setAuthToken(null);
     setSession(null);
+    setIsPasswordRecovery(false);
     if (supabase) {
       await supabase.auth.signOut();
     }
@@ -112,8 +148,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         session,
         loading,
         configured: isSupabaseConfigured,
+        isPasswordRecovery,
         signIn,
         signUp,
+        resetPasswordForEmail,
+        updatePassword,
+        clearPasswordRecovery: () => setIsPasswordRecovery(false),
         signOut,
       }}
     >

@@ -224,6 +224,16 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login' }) => 
                   className="w-full rounded-2xl border border-sage-400/25 bg-white py-3 pl-10 pr-4 text-sm outline-none transition focus:border-teal-muted"
                 />
               </div>
+              {mode === 'login' && (
+                <div className="mt-2 flex justify-end">
+                  <Link
+                    to="/forgot-password"
+                    className="text-xs font-semibold text-teal-muted transition hover:text-teal-deep hover:underline"
+                  >
+                    Forgot Password?
+                  </Link>
+                </div>
+              )}
             </div>
 
             <button

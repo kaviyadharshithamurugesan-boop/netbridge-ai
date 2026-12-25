@@ -5,6 +5,8 @@ import { AppProvider } from './context/AppContext';
 import { Layout } from './components/Layout';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { AuthPage } from './pages/auth/AuthPage';
+import { ForgotPasswordPage } from './pages/auth/ForgotPasswordPage';
+import { ResetPasswordPage } from './pages/auth/ResetPasswordPage';
 import { HomePage } from './pages/HomePage';
 import { ExplorePage } from './pages/ExplorePage';
 import { RoutePlannerPage } from './pages/network/RoutePlannerPage';
@@ -44,6 +46,8 @@ export function App() {
             {/* Public authentication routes */}
             <Route path="/login" element={<AuthPage initialMode="login" />} />
             <Route path="/signup" element={<AuthPage initialMode="signup" />} />
+            <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+            <Route path="/reset-password" element={<ResetPasswordPage />} />
 
             {/* All existing application pages protected behind Supabase Auth */}
             <Route
