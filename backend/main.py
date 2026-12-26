@@ -64,6 +64,7 @@ from database import (
 )
 from migrations import run_migrations
 from ml.pipeline import NetworkCoverageModel, SegmentFeatures
+from routing import plan_real_road_route
 from security import (
     create_access_token,
     decode_access_token,
@@ -158,7 +159,16 @@ def _serialize_contact(c: TrustedContact) -> dict:
 
 
 def _serialize_route(r: SavedRoute) -> dict:
-    return {
+    raw = _safe_json_load(r.segments_json, [])
+    if isinstance(raw, dict):
+        segments = raw.get("segments", [])
+        geometry = raw.get("geometry")
+        routing_provider = raw.get("routingProvider")
+    else:
+        segments = raw if isinstance(raw, list) else []
+        geometry = None
+        routing_provider = None
+    out: dict[str, Any] = {
         "id": r.id,
         "name": r.name,
         "origin": r.origin,
@@ -174,8 +184,13 @@ def _serialize_route(r: SavedRoute) -> dict:
         "saved": bool(r.is_saved),
         "lastTravelled": r.last_travelled,
         "isDemo": bool(r.is_demo),
-        "segments": _safe_json_load(r.segments_json, []),
+        "segments": segments,
     }
+    if geometry:
+        out["geometry"] = geometry
+    if routing_provider:
+        out["routingProvider"] = routing_provider
+    return out
 
 
 def _serialize_journey(j: JourneyHistory) -> dict:
@@ -530,7 +545,14 @@ class RouteCreate(BaseModel):
     isAlternative: bool = False
     saved: bool = True
     lastTravelled: Optional[str] = None
+    routingProvider: Optional[str] = None
+    geometry: Optional[List[List[float]]] = None
     segments: List[Dict[str, Any]] = []
+
+
+class PlanRouteRequest(BaseModel):
+    origin: str = Field(..., min_length=2, max_length=200)
+    destination: str = Field(..., min_length=2, max_length=200)
 
 
 class RouteUpdate(BaseModel):
@@ -1047,10 +1069,31 @@ def list_routes(user_id: Optional[str] = None, authorization: Optional[str] = He
     return [_serialize_route(r) for r in rows]
 
 
+@app.post("/api/routing/plan")
+async def plan_route_endpoint(
+    req: PlanRouteRequest,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """Calculate a real road-network route via OpenRouteService and align coverage segments to it."""
+    _resolve_user(db, None, authorization)
+    _ensure_model_ready()
+    return await plan_real_road_route(req.origin, req.destination, model)
+
+
 @app.post("/api/routes", status_code=201)
 def create_route(req: RouteCreate, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
     user = _resolve_user(db, req.user_id, authorization)
     rid = req.id or f"rt-{uuid.uuid4().hex[:10]}"
+    segments_payload: Any = (
+        {
+            "segments": req.segments,
+            "geometry": req.geometry,
+            "routingProvider": req.routingProvider,
+        }
+        if (req.geometry or req.routingProvider)
+        else req.segments
+    )
     route = SavedRoute(
         id=rid,
         user_id=user.id,
@@ -1067,7 +1110,7 @@ def create_route(req: RouteCreate, authorization: Optional[str] = Header(None), 
         is_alternative=req.isAlternative,
         is_saved=req.saved,
         last_travelled=req.lastTravelled or "Planned just now",
-        segments_json=json.dumps(req.segments),
+        segments_json=json.dumps(segments_payload),
         is_demo=False,
     )
     db.add(route)
