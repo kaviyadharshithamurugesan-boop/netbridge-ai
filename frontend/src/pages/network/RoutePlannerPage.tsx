@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
 import {
+  AlertCircle,
   Bookmark,
   Clock,
+  Loader2,
   Navigation,
   Plus,
   Route as RouteIcon,
@@ -10,55 +12,60 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { api } from '../../services/api';
 import { OPERATOR_STATS, SIGNAL_META } from '../../data/mockData';
-import { OperatorName, PlannedRoute } from '../../types';
+import { OperatorName } from '../../types';
 import { RouteCoverageMap } from '../../components/RouteCoverageMap';
 import { HonestyNotice, SectionHeader, SignalBadge, SourceTag } from '../../components/ui/Primitives';
+
+function parseRoutingError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : 'Could not calculate route.';
+  const jsonStart = raw.indexOf('{');
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart)) as { detail?: string };
+      if (parsed.detail) return parsed.detail;
+    } catch {
+      // fall through
+    }
+  }
+  return raw;
+}
 
 export const RoutePlannerPage: React.FC = () => {
   const { routes, activeRoute, sim, setActiveRouteId, setSimSegment, toggleSaveRoute, addRoute } = useApp();
   const [origin, setOrigin] = useState(activeRoute.origin);
   const [destination, setDestination] = useState(activeRoute.destination);
   const [opFilter, setOpFilter] = useState<OperatorName | 'Best'>('Best');
+  const [planning, setPlanning] = useState(false);
   const [planNotice, setPlanNotice] = useState<string | null>(null);
+  const [planError, setPlanError] = useState<string | null>(null);
 
-  const handlePlan = (e: React.FormEvent) => {
+  const handlePlan = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!origin.trim() || !destination.trim()) return;
-    const match = routes.find(
-      (r) =>
-        r.origin.toLowerCase().includes(origin.toLowerCase()) ||
-        r.destination.toLowerCase().includes(destination.toLowerCase()),
-    );
-    if (match) {
-      setActiveRouteId(match.id);
-      setPlanNotice(`Loaded cached corridor prediction for ${match.name}.`);
+    const oClean = origin.trim();
+    const dClean = destination.trim();
+    if (!oClean || !dClean) {
+      setPlanError('Please enter both a Start Location and Destination.');
+      setPlanNotice(null);
       return;
     }
-    const newRoute: PlannedRoute = {
-      id: `rt-${Date.now()}`,
-      name: `${origin.trim()} → ${destination.trim()}`,
-      origin: origin.trim(),
-      destination: destination.trim(),
-      distanceKm: 64.5,
-      etaMinutes: 112,
-      riskScore: 34,
-      safetyScore: 87,
-      deadZoneCount: 1,
-      recommendedOperator: 'Airtel',
-      terrain: 'Demo Predicted Corridor · Mixed Hills',
-      saved: true,
-      lastTravelled: 'Planned just now',
-      segments: activeRoute.segments.slice(0, 4).map((s, idx) => ({
-        ...s,
-        id: `dyn-${Date.now()}-${idx}`,
-        name: idx === 0 ? `${origin.trim()} Exit` : idx === 3 ? `${destination.trim()} Entry` : `Mid-Corridor Ridge ${idx}`,
-        source: 'Predicted (AI Demo Model)',
-      })),
-    };
-    addRoute(newRoute);
-    setActiveRouteId(newRoute.id);
-    setPlanNotice(`Generated AI Demo preview route (${newRoute.name}). Connect OpenStreetMap OSRM/ORS routing API for live turn-by-turn paths.`);
+
+    setPlanning(true);
+    setPlanNotice(null);
+    setPlanError(null);
+    try {
+      const planned = await api.planRoute(oClean, dClean);
+      addRoute(planned);
+      setActiveRouteId(planned.id);
+      setPlanNotice(
+        `Calculated road route via OpenRouteService: ${planned.origin} → ${planned.destination} (${planned.distanceKm} km, ~${planned.etaMinutes} min). Coverage quality along each road section uses the AI Demo Model.`,
+      );
+    } catch (err: unknown) {
+      setPlanError(parseRoutingError(err));
+    } finally {
+      setPlanning(false);
+    }
   };
 
   const alternative = routes.find((r) => r.id !== activeRoute.id && r.riskScore < activeRoute.riskScore) || routes[1];
@@ -111,12 +118,24 @@ export const RoutePlannerPage: React.FC = () => {
         <div className="flex items-end md:col-span-2">
           <button
             type="submit"
-            className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-teal-muted px-4 py-2.5 text-xs font-bold text-white transition hover:bg-teal-deep"
+            disabled={planning}
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-teal-muted px-4 py-2.5 text-xs font-bold text-white transition hover:bg-teal-deep disabled:opacity-60"
           >
-            <Plus className="h-4 w-4" /> Analyze Route
+            {planning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+            {planning ? 'Calculating…' : 'Analyze Route'}
           </button>
         </div>
       </form>
+
+      {planError && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-2xl border border-coral/40 bg-coral-soft px-4 py-3 text-xs font-medium text-coral-deep"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 flex-shrink-0" />
+          <span>{planError}</span>
+        </div>
+      )}
 
       {planNotice && (
         <div className="rounded-2xl border border-teal-muted/25 bg-[#EDF5F3] px-4 py-3 text-xs font-medium text-teal-deep">
@@ -272,8 +291,10 @@ export const RoutePlannerPage: React.FC = () => {
       </div>
 
       <HonestyNotice>
-        Routing overlays use Leaflet + OpenStreetMap tiles (plus an Offline Schematic toggle). Live turn-by-turn
-        routing requires plugging in an OSRM or OpenRouteService API endpoint.
+        Real road-network directions use OpenRouteService (proxied through the backend with your configured API key)
+        over OpenStreetMap Leaflet tiles. No straight-line or fabricated fallback routes are returned when a lookup
+        fails. Signal coverage estimates along each road section remain clearly labelled as AI Demo Model predictions
+        until live carrier datasets are connected.
       </HonestyNotice>
     </div>
   );

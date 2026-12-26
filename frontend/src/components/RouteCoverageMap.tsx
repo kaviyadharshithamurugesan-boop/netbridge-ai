@@ -49,13 +49,28 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
     group.clearLayers();
 
     const coords: L.LatLngExpression[] = [];
+    if (route.geometry && route.geometry.length >= 2) {
+      for (const [lat, lng] of route.geometry) {
+        coords.push([lat, lng]);
+      }
+    }
+
     route.segments.forEach((seg, idx) => {
       const q =
         selectedOperator === 'Best' ? seg.quality : seg.operatorScores[selectedOperator].quality;
       const color = SIGNAL_META[q].color;
-      coords.push([seg.lat, seg.lng]);
+      if (!(route.geometry && route.geometry.length >= 2)) {
+        coords.push([seg.lat, seg.lng]);
+      }
 
-      if (idx < route.segments.length - 1) {
+      if (seg.geometry && seg.geometry.length >= 2) {
+        L.polyline(seg.geometry, {
+          color,
+          weight: q === 'no_signal' ? 8 : 6,
+          opacity: 0.92,
+          dashArray: q === 'no_signal' ? '10 8' : undefined,
+        }).addTo(group);
+      } else if (idx < route.segments.length - 1) {
         const next = route.segments[idx + 1];
         L.polyline(
           [

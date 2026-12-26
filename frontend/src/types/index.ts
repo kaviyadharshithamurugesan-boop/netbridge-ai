@@ -43,6 +43,7 @@ export interface RouteSegment {
   lng: number;
   elevationM: number;
   operatorScores: Record<OperatorName, { quality: SignalQuality; dbm: number; tech: string }>;
+  geometry?: [number, number][]; // Exact [lat, lng] road-network polyline slice for this segment
   note?: string;
 }
 
@@ -61,6 +62,8 @@ export interface PlannedRoute {
   terrain: string;
   saved: boolean;
   lastTravelled?: string;
+  routingProvider?: string;
+  geometry?: [number, number][]; // Full [lat, lng] road-network polyline from routing API
   segments: RouteSegment[];
 }
 
