@@ -16,6 +16,7 @@ interface AuthContextValue {
   isPasswordRecovery: boolean;
   signIn: (email: string, password: string) => Promise<AuthResult>;
   signUp: (email: string, password: string, fullName: string) => Promise<AuthResult>;
+  resendConfirmationEmail: (email: string) => Promise<AuthResult>;
   resetPasswordForEmail: (email: string) => Promise<AuthResult>;
   updatePassword: (newPassword: string) => Promise<AuthResult>;
   clearPasswordRecovery: () => void;
@@ -108,6 +109,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { error: null, needsEmailVerification: false };
   };
 
+  const resendConfirmationEmail = async (email: string): Promise<AuthResult> => {
+    if (!supabase) {
+      return { error: 'Supabase Authentication is not configured yet. Please check environment variables.' };
+    }
+    const trimmed = email.trim();
+    if (!trimmed) {
+      return { error: 'Please enter your email address first.' };
+    }
+    const { error } = await supabase.auth.resend({
+      type: 'signup',
+      email: trimmed,
+      options: {
+        emailRedirectTo: `${window.location.origin}/login`,
+      },
+    });
+    if (error) {
+      return { error: error.message };
+    }
+    return { error: null };
+  };
+
   const resetPasswordForEmail = async (email: string): Promise<AuthResult> => {
     if (!supabase) {
       return { error: 'Supabase Authentication is not configured yet. Please check environment variables.' };
@@ -151,6 +173,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isPasswordRecovery,
         signIn,
         signUp,
+        resendConfirmationEmail,
         resetPasswordForEmail,
         updatePassword,
         clearPasswordRecovery: () => setIsPasswordRecovery(false),

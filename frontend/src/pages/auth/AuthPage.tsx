@@ -1,16 +1,51 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { AlertCircle, ArrowRight, CheckCircle2, Lock, Mail, Radio, ShieldCheck, User } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { AnimatedWorld } from '../../components/AnimatedWorld';
 import { NetBuddyAvatar } from '../../components/NetBuddy';
 
+const RESEND_COOLDOWN_SECONDS = 60;
+
+function formatAuthError(raw: string): {
+  message: string;
+  isUnconfirmed?: boolean;
+  isRateLimit?: boolean;
+} {
+  const lower = raw.toLowerCase();
+  if (lower.includes('email not confirmed')) {
+    return {
+      isUnconfirmed: true,
+      message:
+        "Your email address hasn't been confirmed yet. Please check your Inbox and Spam/Junk folder for the verification link, or click Resend Confirmation Email below.",
+    };
+  }
+  if (
+    lower.includes('rate limit') ||
+    lower.includes('over_email_send_rate_limit') ||
+    lower.includes('too many requests')
+  ) {
+    return {
+      isRateLimit: true,
+      message:
+        "We've temporarily reached the email sending limit. Please check your Inbox and Spam/Junk folder for an earlier link, or wait a while before trying again.",
+    };
+  }
+  if (lower.includes('invalid login credentials')) {
+    return {
+      message:
+        'Invalid email or password. Please double-check your email spelling and password. If you forgot your password, click Forgot Password? below. If you are new, switch to Create Account.',
+    };
+  }
+  return { message: raw };
+}
+
 interface AuthPageProps {
   initialMode?: 'login' | 'signup';
 }
 
 export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login' }) => {
-  const { user, loading, configured, signIn, signUp } = useAuth();
+  const { user, loading, configured, signIn, signUp, resendConfirmationEmail } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const fromPath = (location.state as { from?: { pathname?: string } } | null)?.from?.pathname || '/';
@@ -22,6 +57,19 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login' }) => 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
+  const [showResend, setShowResend] = useState(false);
+  const [resendEmail, setResendEmail] = useState('');
+  const [resending, setResending] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
+  const [resendStatus, setResendStatus] = useState<{ kind: 'success' | 'error'; message: string } | null>(null);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = window.setTimeout(() => {
+      setResendCooldown((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [resendCooldown]);
 
   if (!loading && user) {
     return <Navigate to={fromPath} replace />;
@@ -31,6 +79,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login' }) => 
     e.preventDefault();
     setErrorMsg(null);
     setVerifyNotice(null);
+    setResendStatus(null);
 
     if (mode === 'signup' && fullName.trim().length < 2) {
       setErrorMsg('Please enter your name (at least 2 characters).');
@@ -46,20 +95,32 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login' }) => 
       if (mode === 'login') {
         const res = await signIn(email, password);
         if (res.error) {
-          setErrorMsg(res.error);
+          const formatted = formatAuthError(res.error);
+          setErrorMsg(formatted.message);
+          if (formatted.isUnconfirmed) {
+            setResendEmail(email.trim());
+            setShowResend(true);
+          } else {
+            setShowResend(false);
+          }
           return;
         }
+        setShowResend(false);
         navigate(fromPath, { replace: true });
       } else {
         const res = await signUp(email, password, fullName);
         if (res.error) {
-          setErrorMsg(res.error);
+          const formatted = formatAuthError(res.error);
+          setErrorMsg(formatted.message);
           return;
         }
         if (res.needsEmailVerification) {
           setVerifyNotice(
-            'Account created! Please check your email inbox and click the verification link before signing in.',
+            'Account created! Please check your email Inbox and Spam/Junk folder and click the verification link before signing in.',
           );
+          setResendEmail(email.trim());
+          setShowResend(true);
+          setResendCooldown(RESEND_COOLDOWN_SECONDS);
           setPassword('');
           setMode('login');
           return;
@@ -71,10 +132,43 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login' }) => 
     }
   };
 
+  const handleResend = async () => {
+    const targetEmail = (email.trim() || resendEmail.trim());
+    if (!targetEmail) {
+      setResendStatus({ kind: 'error', message: 'Please enter your email address first.' });
+      return;
+    }
+    if (resending || resendCooldown > 0) return;
+
+    setResending(true);
+    setResendStatus(null);
+    try {
+      const res = await resendConfirmationEmail(targetEmail);
+      if (res.error) {
+        const formatted = formatAuthError(res.error);
+        setResendStatus({ kind: 'error', message: formatted.message });
+        if (formatted.isRateLimit) {
+          setResendCooldown(RESEND_COOLDOWN_SECONDS);
+        }
+        return;
+      }
+      setResendEmail(targetEmail);
+      setResendStatus({
+        kind: 'success',
+        message: 'Confirmation email sent! Please check your Inbox and Spam/Junk folder.',
+      });
+      setResendCooldown(RESEND_COOLDOWN_SECONDS);
+    } finally {
+      setResending(false);
+    }
+  };
+
   const switchMode = (next: 'login' | 'signup') => {
     setMode(next);
     setErrorMsg(null);
     setVerifyNotice(null);
+    setShowResend(false);
+    setResendStatus(null);
   };
 
   return (
@@ -174,6 +268,45 @@ export const AuthPage: React.FC<AuthPageProps> = ({ initialMode = 'login' }) => 
             <div className="mt-4 flex items-start gap-2 rounded-2xl border border-coral/40 bg-coral-soft p-3 text-xs text-coral-deep">
               <AlertCircle className="mt-0.5 h-4 w-4 flex-shrink-0" />
               <span>{errorMsg}</span>
+            </div>
+          )}
+
+          {showResend && (
+            <div className="mt-3 rounded-2xl border border-sage-400/25 bg-sage-50/70 p-3 text-xs text-ink-soft">
+              <p className="font-medium text-ink">
+                Didn&apos;t receive the verification link? Check your <span className="font-semibold">Inbox</span> and{' '}
+                <span className="font-semibold">Spam/Junk</span> folder first.
+              </p>
+              <button
+                type="button"
+                onClick={handleResend}
+                disabled={resending || resendCooldown > 0 || !configured}
+                className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-teal-muted/40 bg-white px-3.5 py-1.5 text-xs font-bold text-teal-deep transition hover:bg-sage-100 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <Mail className="h-3.5 w-3.5" />
+                <span>
+                  {resending
+                    ? 'Sending confirmation email…'
+                    : resendCooldown > 0
+                      ? `Resend Confirmation Email (${resendCooldown}s)`
+                      : 'Resend Confirmation Email'}
+                </span>
+              </button>
+              {resendStatus && (
+                <p
+                  role={resendStatus.kind === 'error' ? 'alert' : 'status'}
+                  className={`mt-2 flex items-start gap-1.5 text-[11px] font-semibold ${
+                    resendStatus.kind === 'success' ? 'text-emerald-700' : 'text-coral-deep'
+                  }`}
+                >
+                  {resendStatus.kind === 'success' ? (
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 flex-shrink-0" />
+                  ) : (
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 flex-shrink-0" />
+                  )}
+                  <span>{resendStatus.message}</span>
+                </p>
+              )}
             </div>
           )}
 
