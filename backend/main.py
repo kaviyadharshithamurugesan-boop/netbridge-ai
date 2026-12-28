@@ -1075,10 +1075,28 @@ async def plan_route_endpoint(
     authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db),
 ):
-    """Calculate a real road-network route via OpenRouteService and align coverage segments to it."""
+    """Calculate a real road-network route via HeiGIT OpenRouteService and align coverage segments to it."""
     _resolve_user(db, None, authorization)
     _ensure_model_ready()
-    return await plan_real_road_route(req.origin, req.destination, model)
+    # Pass real non-demo community field measurements (read-only) for spatial blending along the road corridor
+    rows = (
+        db.query(CommunityMeasurement)
+        .filter(CommunityMeasurement.is_demo.is_(False))
+        .order_by(CommunityMeasurement.created_at.desc())
+        .limit(500)
+        .all()
+    )
+    comm_reports = [
+        {
+            "operator": r.operator,
+            "signal_dbm": r.signal_dbm,
+            "approx_lat": r.approx_lat,
+            "approx_lng": r.approx_lng,
+            "is_demo": bool(r.is_demo),
+        }
+        for r in rows
+    ]
+    return await plan_real_road_route(req.origin, req.destination, model, community_reports=comm_reports)
 
 
 @app.post("/api/routes", status_code=201)

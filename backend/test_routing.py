@@ -251,8 +251,37 @@ def run_routing_tests() -> dict:
     )
     rec("segment_polylines_are_contiguous", contiguous)
     rec(
-        "coverage_honestly_labelled_demo_model",
-        all(s["source"] == "Predicted (AI Demo Model)" for s in route["segments"]),
+        "coverage_honestly_labelled_terrain_demo_model",
+        all(s["source"] == "Predicted (Terrain + AI Demo Model)" for s in route["segments"]),
+        str(route["segments"][0]["source"]),
+    )
+
+    # 2c. Verify real non-demo community field measurements blend cleanly and tag source honestly
+    comm_sample = [
+        {
+            "operator": "Airtel",
+            "signal_dbm": -118,
+            "approx_lat": route["segments"][2]["lat"],
+            "approx_lng": route["segments"][2]["lng"],
+            "is_demo": False,
+        }
+    ]
+    route_blended = asyncio.run(
+        routing.plan_real_road_route(
+            "Coimbatore",
+            "Valparai",
+            model,
+            _make_mock_ors_transport(),
+            community_reports=comm_sample,
+        )
+    )
+    blended_seg = route_blended["segments"][2]
+    rec(
+        "community_measurement_blending_works",
+        blended_seg["source"] == "Measured (Community, n=1)"
+        and blended_seg["operatorScores"]["Airtel"]["dbm"] == -118
+        and blended_seg["operatorScores"]["Airtel"]["quality"] == "no_signal",
+        f"source={blended_seg['source']}, airtel={blended_seg['operatorScores']['Airtel']}",
     )
 
     # 3. Error cases (never return fabricated routes!)

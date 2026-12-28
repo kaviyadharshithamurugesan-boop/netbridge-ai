@@ -38,7 +38,13 @@ export interface RouteSegment {
   tech: '5G' | '4G' | '3G' | '2G' | 'None';
   signalDbm: number;
   confidence: number;
-  source: 'Measured (Demo)' | 'Predicted (AI Demo Model)' | 'Community Report (Demo)';
+  source:
+    | 'Measured (Demo)'
+    | 'Predicted (AI Demo Model)'
+    | 'Community Report (Demo)'
+    | 'Predicted (Terrain + AI Demo Model)'
+    | 'Tower + Terrain Estimate'
+    | string;
   lat: number;
   lng: number;
   elevationM: number;

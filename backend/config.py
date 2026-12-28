@@ -49,3 +49,5 @@ OPENROUTESERVICE_BASE_URL: str = os.getenv(
 OPENROUTESERVICE_GEOCODE_BASE_URL: str = os.getenv(
     "OPENROUTESERVICE_GEOCODE_BASE_URL", "https://api.heigit.org/pelias/v1"
 ).strip().rstrip("/")
+# Optional: free OpenCelliD key for real nearest cell-tower distances per operator (backend-only)
+OPENCELLID_API_KEY: str = os.getenv("OPENCELLID_API_KEY", "").strip()
