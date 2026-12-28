@@ -65,10 +65,23 @@ def _make_mock_ors_transport(captured_requests: list[httpx.Request] | None = Non
         if captured_requests is not None:
             captured_requests.append(request)
 
-        if request.url.path == "/geocode/search":
+        if request.url.path == "/pelias/v1/search":
             text = (request.url.params.get("text") or "").lower()
             if "unknown" in text:
                 return httpx.Response(200, json={"type": "FeatureCollection", "features": []})
+            if "erode" in text:
+                return httpx.Response(
+                    200,
+                    json={
+                        "type": "FeatureCollection",
+                        "features": [
+                            {
+                                "geometry": {"type": "Point", "coordinates": [77.7172, 11.3410]},
+                                "properties": {"label": "Erode, Tamil Nadu, India"},
+                            }
+                        ],
+                    },
+                )
             if "coimbatore" in text:
                 return httpx.Response(
                     200,
@@ -108,7 +121,7 @@ def _make_mock_ors_transport(captured_requests: list[httpx.Request] | None = Non
                 },
             )
 
-        if request.url.path == "/v2/directions/driving-car/geojson":
+        if request.url.path == "/openrouteservice/v2/directions/driving-car/geojson":
             return httpx.Response(
                 200,
                 json={
@@ -173,12 +186,43 @@ def run_routing_tests() -> dict:
     # Set fake test key for mocked ORS calls
     routing.OPENROUTESERVICE_API_KEY = "test-mock-ors-key-never-real"
 
-    # 2. Successful road-network route + exact coordinate conversion + segment alignment
+    # 2. Successful road-network route + HeiGIT endpoint URLs + auth header + coordinate conversion
     captured: list[httpx.Request] = []
     route = asyncio.run(
         routing.plan_real_road_route("Coimbatore", "Valparai", model, _make_mock_ors_transport(captured))
     )
-    dir_req = next(r for r in captured if r.url.path == "/v2/directions/driving-car/geojson")
+    geo_reqs = [r for r in captured if r.url.path == "/pelias/v1/search"]
+    dir_req = next(r for r in captured if r.url.path == "/openrouteservice/v2/directions/driving-car/geojson")
+    rec(
+        "uses_heigit_pelias_v1_geocode_endpoint",
+        len(geo_reqs) == 2
+        and all(str(r.url).startswith("https://api.heigit.org/pelias/v1/search") for r in geo_reqs)
+        and all("api_key" not in r.url.params for r in geo_reqs)
+        and all(r.headers.get("authorization") == "test-mock-ors-key-never-real" for r in geo_reqs),
+        str([str(r.url) for r in geo_reqs]),
+    )
+    rec(
+        "uses_heigit_directions_endpoint_and_auth",
+        str(dir_req.url) == "https://api.heigit.org/openrouteservice/v2/directions/driving-car/geojson"
+        and dir_req.headers.get("authorization") == "test-mock-ors-key-never-real",
+        str(dir_req.url),
+    )
+
+    # 2b. Verify Erode geocoding + routing Erode -> Coimbatore
+    erode_captured: list[httpx.Request] = []
+    erode_route = asyncio.run(
+        routing.plan_real_road_route("erode", "Coimbatore", model, _make_mock_ors_transport(erode_captured))
+    )
+    erode_dir = next(r for r in erode_captured if r.url.path == "/openrouteservice/v2/directions/driving-car/geojson")
+    erode_body = json.loads(erode_dir.content.decode())
+    rec(
+        "erode_geocode_and_route",
+        "Erode" in erode_route["origin"]
+        and "Coimbatore" in erode_route["destination"]
+        and erode_body["coordinates"] == [[77.7172, 11.341], [76.9558, 11.0168]],
+        f"origin={erode_route['origin']}, coords={erode_body['coordinates']}",
+    )
+
     sent_body = json.loads(dir_req.content.decode())
     rec(
         "outgoing_ors_uses_lng_lat_order",
@@ -251,7 +295,7 @@ def run_routing_tests() -> dict:
         504,
     )
     def no_route_handler(r: httpx.Request) -> httpx.Response:
-        if r.url.path == "/geocode/search":
+        if r.url.path == "/pelias/v1/search":
             return _make_mock_ors_transport().handle_request(r)
         return httpx.Response(404, json={"error": {"message": "Could not find routable point"}})
 

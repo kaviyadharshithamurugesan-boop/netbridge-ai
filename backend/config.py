@@ -41,8 +41,11 @@ DEMO_USER_PASSWORD: str = os.getenv("DEMO_USER_PASSWORD", "NetBridge@Demo2026")
 SUPABASE_URL: str = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_JWT_AUDIENCE: str = os.getenv("SUPABASE_JWT_AUDIENCE", "authenticated").strip()
 
-# OpenRouteService (free API key — backend-only, NEVER expose in frontend VITE_* vars!)
+# OpenRouteService / HeiGIT (free API key — backend-only, NEVER expose in frontend VITE_* vars!)
 OPENROUTESERVICE_API_KEY: str = os.getenv("OPENROUTESERVICE_API_KEY", "").strip()
 OPENROUTESERVICE_BASE_URL: str = os.getenv(
-    "OPENROUTESERVICE_BASE_URL", "https://api.openrouteservice.org"
+    "OPENROUTESERVICE_BASE_URL", "https://api.heigit.org/openrouteservice"
+).strip().rstrip("/")
+OPENROUTESERVICE_GEOCODE_BASE_URL: str = os.getenv(
+    "OPENROUTESERVICE_GEOCODE_BASE_URL", "https://api.heigit.org/pelias/v1"
 ).strip().rstrip("/")

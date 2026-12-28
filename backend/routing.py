@@ -18,7 +18,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from fastapi import HTTPException
 
-from config import OPENROUTESERVICE_API_KEY, OPENROUTESERVICE_BASE_URL
+from config import (
+    OPENROUTESERVICE_API_KEY,
+    OPENROUTESERVICE_BASE_URL,
+    OPENROUTESERVICE_GEOCODE_BASE_URL,
+)
 from ml.pipeline import OPERATORS, NetworkCoverageModel, SegmentFeatures
 
 TIMEOUT_SECONDS = 20.0
@@ -39,7 +43,7 @@ def _require_api_key() -> str:
             status_code=503,
             detail=(
                 "Live road routing is not configured yet: OPENROUTESERVICE_API_KEY is missing on the backend. "
-                "Add a free API key from https://openrouteservice.org/dev/#/signup to your backend environment."
+                "Add a free API key from https://account.heigit.org to your backend environment."
             ),
         )
     return key
@@ -136,13 +140,16 @@ def _map_ors_error(resp: httpx.Response, context: str) -> HTTPException:
 
 
 async def geocode_place(client: httpx.AsyncClient, query: str, api_key: str) -> GeocodedPlace:
-    """Resolve a free-text place name to verified `[lat, lng]` coordinates via ORS Pelias geocoding."""
-    url = f"{OPENROUTESERVICE_BASE_URL}/geocode/search"
+    """Resolve a free-text place name to verified `[lat, lng]` coordinates via HeiGIT Pelias v1 geocoding."""
+    url = f"{OPENROUTESERVICE_GEOCODE_BASE_URL}/search"
     try:
         resp = await client.get(
             url,
-            params={"api_key": api_key, "text": query.strip(), "size": 3},
-            headers={"Accept": "application/json"},
+            params={"text": query.strip(), "size": 3},
+            headers={
+                "Authorization": api_key,
+                "Accept": "application/json",
+            },
         )
     except httpx.TimeoutException:
         raise HTTPException(
