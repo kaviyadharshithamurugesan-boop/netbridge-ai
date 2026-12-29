@@ -2,12 +2,36 @@ import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import { Layers, Maximize2, WifiOff } from 'lucide-react';
 import { SIGNAL_META } from '../data/mockData';
-import { OperatorName, PlannedRoute } from '../types';
+import { OperatorName, PlannedRoute, RouteSegment, SignalQuality } from '../types';
+
+const ESTIMATE_RANK: Record<SignalQuality, number> = {
+  excellent: 3,
+  moderate: 2,
+  weak: 1,
+  no_signal: 0,
+  insufficient_data: -1,
+};
+
+function getSegmentModelEstimate(seg: RouteSegment, selectedOperator: OperatorName | 'Best') {
+  if (selectedOperator !== 'Best') {
+    return seg.operatorScores[selectedOperator]?.modelEstimate || null;
+  }
+  const candidates = Object.values(seg.operatorScores || {})
+    .map((entry) => entry?.modelEstimate)
+    .filter((est): est is NonNullable<typeof est> => Boolean(est));
+  if (candidates.length === 0) return null;
+  return candidates.sort((a, b) => {
+    const rDiff = (ESTIMATE_RANK[b.quality] ?? -1) - (ESTIMATE_RANK[a.quality] ?? -1);
+    if (rDiff !== 0) return rDiff;
+    return (b.dbm ?? -999) - (a.dbm ?? -999);
+  })[0];
+}
 
 interface RouteCoverageMapProps {
   route: PlannedRoute;
   activeSegmentIndex?: number;
   selectedOperator?: OperatorName | 'Best';
+  showAiEstimate?: boolean;
   height?: string;
   onSelectSegment?: (idx: number) => void;
 }
@@ -22,6 +46,7 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
   route,
   activeSegmentIndex = 0,
   selectedOperator = 'Best',
+  showAiEstimate = false,
   height = '340px',
   onSelectSegment,
 }) => {
@@ -73,7 +98,13 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
 
     route.segments.forEach((seg, idx) => {
       const opEntry = selectedOperator === 'Best' ? null : seg.operatorScores[selectedOperator];
-      const q = opEntry ? opEntry.quality : seg.quality;
+      const baseQuality = opEntry ? opEntry.quality : seg.quality;
+      const aiEstimate =
+        showAiEstimate && baseQuality === 'insufficient_data'
+          ? getSegmentModelEstimate(seg, selectedOperator)
+          : null;
+      const isEstimated = Boolean(aiEstimate);
+      const q: SignalQuality = aiEstimate ? aiEstimate.quality : baseQuality;
       const color = SIGNAL_META[q].color;
       const isNoSig = q === 'no_signal';
       const isUnknown = q === 'insufficient_data';
@@ -81,13 +112,22 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
         coords.push([seg.lat, seg.lng]);
       }
 
+      const lineStyle: L.PolylineOptions = isEstimated
+        ? {
+            color,
+            weight: 5,
+            opacity: 0.72,
+            dashArray: '8 6',
+          }
+        : {
+            color,
+            weight: isNoSig ? 8 : isUnknown ? 5 : 6,
+            opacity: isUnknown ? 0.78 : 0.92,
+            dashArray: isNoSig ? '10 8' : isUnknown ? '4 8' : undefined,
+          };
+
       if (seg.geometry && seg.geometry.length >= 2) {
-        L.polyline(seg.geometry, {
-          color,
-          weight: isNoSig ? 8 : isUnknown ? 5 : 6,
-          opacity: isUnknown ? 0.78 : 0.92,
-          dashArray: isNoSig ? '10 8' : isUnknown ? '4 8' : undefined,
-        }).addTo(group);
+        L.polyline(seg.geometry, lineStyle).addTo(group);
       } else if (idx < route.segments.length - 1) {
         const next = route.segments[idx + 1];
         L.polyline(
@@ -95,12 +135,7 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
             [seg.lat, seg.lng],
             [next.lat, next.lng],
           ],
-          {
-            color,
-            weight: isNoSig ? 8 : isUnknown ? 5 : 6,
-            opacity: isUnknown ? 0.78 : 0.9,
-            dashArray: isNoSig ? '10 8' : isUnknown ? '4 8' : undefined,
-          },
+          lineStyle,
         ).addTo(group);
       }
 
@@ -110,20 +145,22 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
         color: '#ffffff',
         weight: isActive ? 3 : 2,
         fillColor: color,
-        fillOpacity: isUnknown ? 0.85 : 1,
+        fillOpacity: isEstimated ? 0.85 : isUnknown ? 0.85 : 1,
       }).addTo(group);
 
-      const dbmVal = opEntry ? opEntry.dbm : seg.signalDbm;
-      const techVal = opEntry ? opEntry.tech : seg.tech;
+      const dbmVal = aiEstimate ? aiEstimate.dbm : opEntry ? opEntry.dbm : seg.signalDbm;
+      const techVal = aiEstimate ? aiEstimate.tech : opEntry ? opEntry.tech : seg.tech;
       const srcVal = (opEntry && opEntry.source) || seg.source;
       const confVal = opEntry && typeof opEntry.confidence === 'number' ? opEntry.confidence : seg.confidence;
       const nVal = opEntry && typeof opEntry.sampleCount === 'number' ? opEntry.sampleCount : seg.sampleCount;
-      const readingText =
-        q === 'insufficient_data'
+      const readingText = isEstimated
+        ? `AI Estimated (Not Measured) — ${techVal} · ${SIGNAL_META[q].label}${dbmVal != null ? ` (${dbmVal} dBm)` : ''}`
+        : q === 'insufficient_data'
           ? 'No verified readings yet'
           : `${techVal} · ${SIGNAL_META[q].label}${dbmVal != null ? ` (${dbmVal} dBm)` : ''}`;
-      const confText =
-        q === 'insufficient_data'
+      const confText = isEstimated
+        ? 'Demo model hint only · Not a real measurement'
+        : q === 'insufficient_data'
           ? srcVal
           : `${srcVal}${nVal != null ? ` · n=${nVal}` : ''} · Conf ${Math.round(confVal * 100)}%`;
 
@@ -167,7 +204,7 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
     return () => {
       // Keep instance alive across prop updates; cleanup on unmount below
     };
-  }, [route, activeSegmentIndex, selectedOperator, schematicMode]);
+  }, [route, activeSegmentIndex, selectedOperator, showAiEstimate, schematicMode]);
 
   useEffect(() => {
     return () => {
@@ -233,8 +270,13 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
               const x = 36 + (i / Math.max(1, route.segments.length - 1)) * 568;
               const y = 118 - (seg.elevationM / 2400) * 78;
               const next = route.segments[i + 1];
-              const q =
+              const baseQ =
                 selectedOperator === 'Best' ? seg.quality : seg.operatorScores[selectedOperator].quality;
+              const est =
+                showAiEstimate && baseQ === 'insufficient_data'
+                  ? getSegmentModelEstimate(seg, selectedOperator)
+                  : null;
+              const q: SignalQuality = est ? est.quality : baseQ;
               const isAct = i === activeSegmentIndex;
               return (
                 <g key={seg.id} className="cursor-pointer" onClick={() => onSelectSegment?.(i)}>
@@ -246,7 +288,7 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
                       y2={118 - (next.elevationM / 2400) * 78}
                       stroke={SIGNAL_META[q].color}
                       strokeWidth="6"
-                      strokeDasharray={q === 'no_signal' ? '8 6' : undefined}
+                      strokeDasharray={est || q === 'no_signal' ? '8 6' : q === 'insufficient_data' ? '4 8' : undefined}
                       strokeLinecap="round"
                     />
                   )}
@@ -297,7 +339,11 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
             {SIGNAL_META[q].label}
           </span>
         ))}
-        <span className="ml-auto text-[10px] text-ink-muted">Dashed circle = approx. cell area (no GPS)</span>
+        <span className="ml-auto text-[10px] text-ink-muted">
+          {showAiEstimate
+            ? 'Dashed line = AI Estimated (not measured) · Dashed circle = approx. cell area (no GPS)'
+            : 'Dashed circle = approx. cell area (no GPS)'}
+        </span>
       </div>
     </div>
   );

@@ -38,6 +38,7 @@ from config import CORS_ORIGINS, DATABASE_URL, DEMO_USER_EMAIL, SUPABASE_URL
 from database import (
     Achievement,
     CommunityMeasurement,
+    DriveTestMeasurement,
     EmergencyDeliveryStatus,
     EmergencyEvent,
     EmergencySosRecord,
@@ -63,6 +64,7 @@ from database import (
     is_sqlite,
 )
 from migrations import run_migrations
+from csv_importer import import_drive_test_csv
 from ml.pipeline import NetworkCoverageModel, SegmentFeatures
 from routing import plan_real_road_route
 from signal_policy import classify_signal_dbm, is_dbm_valid, normalize_tech
@@ -556,6 +558,10 @@ class PlanRouteRequest(BaseModel):
     destination: str = Field(..., min_length=2, max_length=200)
 
 
+class CsvImportRequest(BaseModel):
+    csvText: str = Field(..., min_length=1)
+
+
 class RouteUpdate(BaseModel):
     saved: Optional[bool] = None
     name: Optional[str] = None
@@ -683,6 +689,7 @@ def health(db: Session = Depends(get_db)):
             "sos_records": db.query(EmergencySosRecord).count(),
             "notifications": db.query(Notification).count(),
             "community_reports": db.query(CommunityMeasurement).count(),
+            "drive_test_measurements": db.query(DriveTestMeasurement).count(),
         },
         "model_metrics": model.metrics,
     }
@@ -1079,15 +1086,35 @@ async def plan_route_endpoint(
     """Calculate a real road-network route via HeiGIT OpenRouteService and align coverage segments to it."""
     _resolve_user(db, None, authorization)
     _ensure_model_ready()
-    # Pass real non-demo community field measurements (read-only) for spatial blending along the road corridor
-    rows = (
+    # Load ONLY verified non-demo measurements: real Drive-Test CSV logs + consented community reports
+    dt_rows = (
+        db.query(DriveTestMeasurement)
+        .filter(DriveTestMeasurement.is_demo.is_(False))
+        .order_by(DriveTestMeasurement.measured_at.desc())
+        .limit(2000)
+        .all()
+    )
+    comm_rows = (
         db.query(CommunityMeasurement)
         .filter(CommunityMeasurement.is_demo.is_(False))
         .order_by(CommunityMeasurement.created_at.desc())
         .limit(500)
         .all()
     )
-    comm_reports = [
+    combined_reports = [
+        {
+            "operator": r.operator,
+            "technology": r.technology,
+            "quality": r.quality,
+            "signal_dbm": r.signal_dbm,
+            "approx_lat": r.lat,
+            "approx_lng": r.lng,
+            "measured_at": r.measured_at.isoformat() if r.measured_at else None,
+            "source_type": "drive_test_csv",
+            "is_demo": False,
+        }
+        for r in dt_rows
+    ] + [
         {
             "operator": r.operator,
             "technology": r.technology,
@@ -1096,11 +1123,12 @@ async def plan_route_endpoint(
             "approx_lat": r.approx_lat,
             "approx_lng": r.approx_lng,
             "created_at": r.created_at.isoformat() if r.created_at else None,
+            "source_type": "community",
             "is_demo": bool(r.is_demo),
         }
-        for r in rows
+        for r in comm_rows
     ]
-    return await plan_real_road_route(req.origin, req.destination, model, community_reports=comm_reports)
+    return await plan_real_road_route(req.origin, req.destination, model, community_reports=combined_reports)
 
 
 @app.post("/api/routes", status_code=201)
@@ -1667,6 +1695,62 @@ def submit_community_report(req: CommunityReportCreate, authorization: Optional[
     db.commit()
     db.refresh(report)
     return _serialize_community(report)
+
+
+# ---------------------------------------------------------------------------
+# Drive-Test CSV Importer (Real Android Field Logs — separate from demo data)
+# ---------------------------------------------------------------------------
+@app.post("/api/measurements/import-csv", status_code=201)
+def import_csv_measurements(
+    req: CsvImportRequest,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """Validate, deduplicate, and store real Android signal log CSV rows (is_demo=False)."""
+    user = _resolve_user(db, None, authorization)
+    try:
+        return import_drive_test_csv(req.csvText, db, user_id=user.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/measurements/summary")
+def get_measurements_summary(
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """Return counts and operator/technology breakdown for verified drive-test CSV rows."""
+    _resolve_user(db, None, authorization)
+    rows = (
+        db.query(
+            DriveTestMeasurement.operator,
+            DriveTestMeasurement.technology,
+            DriveTestMeasurement.measured_at,
+        )
+        .filter(DriveTestMeasurement.is_demo.is_(False))
+        .all()
+    )
+    op_summary: Dict[str, int] = {"Jio": 0, "Airtel": 0, "Vi": 0, "BSNL": 0}
+    tech_summary: Dict[str, int] = {"5G": 0, "4G": 0, "3G": 0, "2G": 0, "None": 0}
+    oldest: Optional[datetime] = None
+    newest: Optional[datetime] = None
+    for op, tech, ts in rows:
+        op_summary[op] = op_summary.get(op, 0) + 1
+        tech_summary[tech] = tech_summary.get(tech, 0) + 1
+        if ts is not None:
+            if oldest is None or ts < oldest:
+                oldest = ts
+            if newest is None or ts > newest:
+                newest = ts
+    return {
+        "totalCount": len(rows),
+        "operatorsSummary": op_summary,
+        "techSummary": tech_summary,
+        "oldestMeasuredAt": oldest.isoformat() if oldest else None,
+        "newestMeasuredAt": newest.isoformat() if newest else None,
+        "sourceType": "drive_test_csv",
+        "isDemo": False,
+    }
 
 
 # ---------------------------------------------------------------------------

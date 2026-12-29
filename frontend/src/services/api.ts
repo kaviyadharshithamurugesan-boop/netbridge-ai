@@ -97,6 +97,34 @@ export interface BootstrapPayload {
   communityReports: CommunityReport[];
 }
 
+export interface CsvImportRejectedRow {
+  row: number;
+  reason: string;
+}
+
+export interface CsvImportResult {
+  batchId: string;
+  totalRows: number;
+  importedCount: number;
+  duplicateCount: number;
+  rejectedCount: number;
+  rejectedRows: CsvImportRejectedRow[];
+  operatorsSummary: Record<string, number>;
+  techSummary: Record<string, number>;
+  sourceType: string;
+  isDemo: boolean;
+}
+
+export interface MeasurementSummary {
+  totalCount: number;
+  operatorsSummary: Record<string, number>;
+  techSummary: Record<string, number>;
+  oldestMeasuredAt: string | null;
+  newestMeasuredAt: string | null;
+  sourceType: string;
+  isDemo: boolean;
+}
+
 export const api = {
   health: () => request<{ status: string; database_type: string; database_connected: boolean }>('/health'),
   bootstrap: () => request<BootstrapPayload>('/bootstrap'),
@@ -189,6 +217,14 @@ export const api = {
     request<TravelMemory>('/memories', { method: 'POST', body: JSON.stringify(mem) }),
   createPostcard: (card: Omit<PostcardData, 'id'>) =>
     request<PostcardData>('/postcards', { method: 'POST', body: JSON.stringify(card) }),
+
+  // Drive-Test CSV Importer (real Android field logs)
+  importDriveTestCsv: (csvText: string) =>
+    request<CsvImportResult>('/measurements/import-csv', {
+      method: 'POST',
+      body: JSON.stringify({ csvText }),
+    }),
+  getMeasurementsSummary: () => request<MeasurementSummary>('/measurements/summary'),
 
   // Community Network Reports
   createCommunityReport: (report: Omit<CommunityReport, 'id' | 'timestamp'> & { user_consented: boolean }) =>

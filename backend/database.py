@@ -527,6 +527,30 @@ class CommunityMeasurement(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
 
+# ---------------------------------------------------------------------------
+# 10. Verified Drive-Test CSV Imports (strictly separate from demo/synthetic data)
+# ---------------------------------------------------------------------------
+class DriveTestMeasurement(Base):
+    """Validated real signal logs imported from Android drive-test CSV files."""
+
+    __tablename__ = "drive_test_measurements"
+
+    id = Column(String(64), primary_key=True, index=True)
+    dedup_hash = Column(String(64), unique=True, nullable=False, index=True)
+    user_id = Column(String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    batch_id = Column(String(64), nullable=False, index=True)
+    operator = Column(String(32), nullable=False, index=True)
+    technology = Column(String(16), nullable=False, index=True)
+    signal_dbm = Column(Integer, nullable=True)
+    quality = Column(String(24), nullable=False)
+    lat = Column(Float, nullable=False, index=True)
+    lng = Column(Float, nullable=False, index=True)
+    measured_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    source_type = Column(String(32), nullable=False, default="drive_test_csv")
+    is_demo = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
 def check_db_connection() -> bool:
     try:
         with engine.connect() as conn:

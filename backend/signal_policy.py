@@ -208,7 +208,7 @@ def evaluate_segment_operators(
       }
     """
     ref_now = now or datetime.now(timezone.utc)
-    grouped: Dict[str, Dict[str, List[Tuple[float, float, Optional[int], datetime]]]] = {
+    grouped: Dict[str, Dict[str, List[Tuple[float, float, Optional[int], datetime, str]]]] = {
         op: {} for op in OPERATORS
     }
 
@@ -242,13 +242,14 @@ def evaluate_segment_operators(
         raw_quality = str(rep.get("quality") or "").strip().lower()
         raw_dbm = rep.get("signal_dbm")
 
+        raw_source = str(rep.get("source_type") or rep.get("data_source") or "community")
         if norm_tech == "None" or (raw_quality == "no_signal" and raw_dbm is None):
-            grouped[op].setdefault("None", []).append((d_km, age_days, None, ts))
+            grouped[op].setdefault("None", []).append((d_km, age_days, None, ts, raw_source))
             continue
 
         if raw_dbm is None or not is_dbm_valid(raw_dbm, norm_tech):
             continue
-        grouped[op].setdefault(norm_tech, []).append((d_km, age_days, int(round(float(raw_dbm))), ts))
+        grouped[op].setdefault(norm_tech, []).append((d_km, age_days, int(round(float(raw_dbm))), ts, raw_source))
 
     op_scores: Dict[str, Dict[str, Any]] = {}
     measured_ops: List[str] = []
@@ -262,9 +263,12 @@ def evaluate_segment_operators(
         newest_ts: Optional[datetime] = None
         newest_age = 9999.0
         all_dbms: List[int] = []
+        has_drive_test = False
 
         for t_key, hits in tech_buckets.items():
             op_sample_count += len(hits)
+            if any(h[4] == "drive_test_csv" for h in hits):
+                has_drive_test = True
             t_newest_ts = max(h[3] for h in hits)
             t_newest_age = min(h[1] for h in hits)
             if newest_ts is None or t_newest_ts > newest_ts:
@@ -283,7 +287,7 @@ def evaluate_segment_operators(
             w_sum = 0.0
             v_sum = 0.0
             t_dbms: List[int] = []
-            for d_km, age_days, dbm_val, _ts in hits:
+            for d_km, age_days, dbm_val, _ts, _src in hits:
                 assert dbm_val is not None
                 w = compute_measurement_weight(d_km, age_days)
                 w_sum += w
@@ -328,10 +332,11 @@ def evaluate_segment_operators(
             ),
         )
         rep_info = by_tech[rep_tech]
+        origin_tag = "Drive Test" if has_drive_test else "Community"
         source_label = (
-            "Verified Measured (Community)"
+            f"Verified Measured ({origin_tag})"
             if op_sample_count >= MIN_SAMPLES_VERIFIED
-            else "Sparse Measured (Community)"
+            else f"Sparse Measured ({origin_tag})"
         )
         conf = _compute_confidence(op_sample_count, newest_age, all_dbms)
 

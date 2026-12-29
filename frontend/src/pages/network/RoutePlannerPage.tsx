@@ -14,9 +14,29 @@ import {
 import { useApp } from '../../context/AppContext';
 import { api } from '../../services/api';
 import { OPERATOR_STATS, SIGNAL_META } from '../../data/mockData';
-import { OperatorName } from '../../types';
+import { OperatorName, RouteSegment, SignalQuality } from '../../types';
 import { RouteCoverageMap } from '../../components/RouteCoverageMap';
 import { HonestyNotice, SectionHeader, SignalBadge, SourceTag } from '../../components/ui/Primitives';
+
+const ESTIMATE_RANK: Record<SignalQuality, number> = {
+  excellent: 3,
+  moderate: 2,
+  weak: 1,
+  no_signal: 0,
+  insufficient_data: -1,
+};
+
+function getBestModelEstimate(seg: RouteSegment) {
+  const candidates = Object.values(seg.operatorScores || {})
+    .map((entry) => entry?.modelEstimate)
+    .filter((est): est is NonNullable<typeof est> => Boolean(est));
+  if (candidates.length === 0) return null;
+  return candidates.sort((a, b) => {
+    const rDiff = (ESTIMATE_RANK[b.quality] ?? -1) - (ESTIMATE_RANK[a.quality] ?? -1);
+    if (rDiff !== 0) return rDiff;
+    return (b.dbm ?? -999) - (a.dbm ?? -999);
+  })[0];
+}
 
 function parseRoutingError(err: unknown): string {
   const raw = err instanceof Error ? err.message : 'Could not calculate route.';
@@ -37,6 +57,7 @@ export const RoutePlannerPage: React.FC = () => {
   const [origin, setOrigin] = useState(activeRoute.origin);
   const [destination, setDestination] = useState(activeRoute.destination);
   const [opFilter, setOpFilter] = useState<OperatorName | 'Best'>('Best');
+  const [showAiEstimate, setShowAiEstimate] = useState(false);
   const [planning, setPlanning] = useState(false);
   const [planNotice, setPlanNotice] = useState<string | null>(null);
   const [planError, setPlanError] = useState<string | null>(null);
@@ -172,23 +193,46 @@ export const RoutePlannerPage: React.FC = () => {
               <h2 className="font-display text-xl font-bold text-ink">{activeRoute.name}</h2>
               <p className="text-xs text-ink-soft">{activeRoute.terrain}</p>
             </div>
-            <button
-              type="button"
-              onClick={() => toggleSaveRoute(activeRoute.id)}
-              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold ${
-                activeRoute.saved
-                  ? 'border-teal-muted/40 bg-sage-100 text-teal-deep'
-                  : 'border-sage-400/25 bg-white text-ink-soft'
-              }`}
-            >
-              <Bookmark className={`h-3.5 w-3.5 ${activeRoute.saved ? 'fill-current' : ''}`} />
-              {activeRoute.saved ? 'Saved' : 'Save Route'}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={showAiEstimate}
+                onClick={() => setShowAiEstimate((v) => !v)}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
+                  showAiEstimate
+                    ? 'border-amber-500/60 bg-amber-50 text-amber-900'
+                    : 'border-sage-400/25 bg-white text-ink-soft hover:bg-sage-50'
+                }`}
+              >
+                <Sparkles className={`h-3.5 w-3.5 ${showAiEstimate ? 'text-amber-600' : 'text-ink-muted'}`} />
+                Show AI Estimate (Not Measured)
+              </button>
+              <button
+                type="button"
+                onClick={() => toggleSaveRoute(activeRoute.id)}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold ${
+                  activeRoute.saved
+                    ? 'border-teal-muted/40 bg-sage-100 text-teal-deep'
+                    : 'border-sage-400/25 bg-white text-ink-soft'
+                }`}
+              >
+                <Bookmark className={`h-3.5 w-3.5 ${activeRoute.saved ? 'fill-current' : ''}`} />
+                {activeRoute.saved ? 'Saved' : 'Save Route'}
+              </button>
+            </div>
           </div>
+          {showAiEstimate && (
+            <div className="mb-3 rounded-xl border border-amber-400/40 bg-amber-50/90 px-3 py-2 text-[11px] font-medium text-amber-900">
+              Dashed map lines are <strong>AI Estimated (Not Measured)</strong> model hints only. Solid lines show
+              verified real readings. AI estimates are never stored as measurements or given fake confidence scores.
+            </div>
+          )}
           <RouteCoverageMap
             route={activeRoute}
             activeSegmentIndex={sim.segmentIndex}
             selectedOperator={opFilter}
+            showAiEstimate={showAiEstimate}
             height="360px"
             onSelectSegment={(idx) => setSimSegment(idx)}
           />
@@ -273,8 +317,10 @@ export const RoutePlannerPage: React.FC = () => {
                   source: seg.source,
                   confidence: seg.confidence,
                   sampleCount: seg.sampleCount,
-                  modelHint: null,
+                  modelHint: getBestModelEstimate(seg),
                 };
+            const activeEst = showAiEstimate && eff.quality === 'insufficient_data' ? eff.modelHint : null;
+            const displayQuality = activeEst ? activeEst.quality : eff.quality;
             return (
               <div
                 key={seg.id}
@@ -288,20 +334,25 @@ export const RoutePlannerPage: React.FC = () => {
                 <div className="flex items-center gap-3">
                   <span
                     className="h-3 w-3 rounded-full"
-                    style={{ backgroundColor: SIGNAL_META[eff.quality].color }}
+                    style={{
+                      backgroundColor: SIGNAL_META[displayQuality].color,
+                      border: activeEst ? '1.5px dashed #FFFFFF' : undefined,
+                    }}
                   />
                   <div>
                     <p className="text-sm font-bold text-ink">
                       {seg.name} <span className="font-normal text-ink-muted">({seg.startKm}–{seg.endKm} km)</span>
                     </p>
                     <p className="text-[11px] text-ink-soft">
-                      {seg.elevationM} m elev · {eff.source}
-                      {typeof eff.sampleCount === 'number' ? ` (n=${eff.sampleCount})` : ''} ·{' '}
-                      {eff.quality === 'insufficient_data'
-                        ? 'No verified reading'
-                        : `Confidence ${Math.round(eff.confidence * 100)}%`}
+                      {seg.elevationM} m elev · {activeEst ? 'AI Estimated (Not Measured)' : eff.source}
+                      {!activeEst && typeof eff.sampleCount === 'number' ? ` (n=${eff.sampleCount})` : ''} ·{' '}
+                      {activeEst
+                        ? 'No measured confidence'
+                        : eff.quality === 'insufficient_data'
+                          ? 'No verified reading'
+                          : `Confidence ${Math.round(eff.confidence * 100)}%`}
                     </p>
-                    {eff.quality === 'insufficient_data' && eff.modelHint && (
+                    {!activeEst && eff.quality === 'insufficient_data' && eff.modelHint && (
                       <p className="text-[10px] text-ink-muted">
                         Demo model hint only (not measured): {eff.modelHint.tech} ·{' '}
                         {SIGNAL_META[eff.modelHint.quality]?.label || eff.modelHint.quality}
@@ -312,11 +363,13 @@ export const RoutePlannerPage: React.FC = () => {
                 </div>
                 <div className="flex items-center gap-2.5">
                   <span className="rounded-lg bg-sage-50 px-2.5 py-1 text-xs font-bold text-teal-deep">
-                    {eff.quality === 'insufficient_data'
-                      ? 'No reading'
-                      : `${eff.tech}${eff.dbm != null ? ` · ${eff.dbm} dBm` : ''}`}
+                    {activeEst
+                      ? `AI Est: ${activeEst.tech}${activeEst.dbm != null ? ` · ${activeEst.dbm} dBm` : ''}`
+                      : eff.quality === 'insufficient_data'
+                        ? 'No reading'
+                        : `${eff.tech}${eff.dbm != null ? ` · ${eff.dbm} dBm` : ''}`}
                   </span>
-                  <SignalBadge quality={eff.quality} />
+                  <SignalBadge quality={displayQuality} />
                 </div>
               </div>
             );

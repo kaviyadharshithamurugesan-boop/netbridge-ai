@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import { Award, Globe, Plus, ShieldCheck } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Award, Globe, Loader2, Plus, ShieldCheck, Upload } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { api, CsvImportResult, MeasurementSummary } from '../../services/api';
 import { OperatorName, SignalQuality } from '../../types';
 import { RouteCoverageMap } from '../../components/RouteCoverageMap';
 import { HonestyNotice, SectionHeader, SignalBadge } from '../../components/ui/Primitives';
@@ -21,6 +22,65 @@ export const CommunityMapPage: React.FC = () => {
   const [areaLabel, setAreaLabel] = useState(currentSegment.name);
   const [signalDbm, setSignalDbm] = useState(-92);
   const [notice, setNotice] = useState<string | null>(null);
+  const [csvFile, setCsvFile] = useState<File | null>(null);
+  const [csvImporting, setCsvImporting] = useState(false);
+  const [csvError, setCsvError] = useState<string | null>(null);
+  const [csvResult, setCsvResult] = useState<CsvImportResult | null>(null);
+  const [dbSummary, setDbSummary] = useState<MeasurementSummary | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getMeasurementsSummary()
+      .then((res) => {
+        if (active) setDbSummary(res);
+      })
+      .catch(() => {
+        // Ignore when offline or unauthenticated
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleCsvImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!csvFile) {
+      setCsvError('Please choose a .csv file first.');
+      return;
+    }
+    if (csvFile.size > 2 * 1024 * 1024) {
+      setCsvError('CSV file exceeds the 2 MB upload limit.');
+      return;
+    }
+    setCsvImporting(true);
+    setCsvError(null);
+    setCsvResult(null);
+    try {
+      const text = await csvFile.text();
+      const res = await api.importDriveTestCsv(text);
+      setCsvResult(res);
+      setCsvFile(null);
+      api.getMeasurementsSummary().then(setDbSummary).catch(() => {});
+    } catch (err: unknown) {
+      const raw = err instanceof Error ? err.message : 'Failed to import CSV file.';
+      const jsonStart = raw.indexOf('{');
+      if (jsonStart >= 0) {
+        try {
+          const parsed = JSON.parse(raw.slice(jsonStart)) as { detail?: string };
+          if (parsed.detail) {
+            setCsvError(parsed.detail);
+            return;
+          }
+        } catch {
+          // fall through
+        }
+      }
+      setCsvError(raw);
+    } finally {
+      setCsvImporting(false);
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -180,6 +240,70 @@ export const CommunityMapPage: React.FC = () => {
                 Submit Privacy-Safe Report
               </button>
               {notice && <p className="text-[11px] font-semibold text-teal-deep">{notice}</p>}
+            </div>
+          </form>
+
+          <form onSubmit={handleCsvImport} className="nb-card rounded-[28px] p-5">
+            <div className="flex items-center gap-2 font-display text-lg font-bold text-ink">
+              <Upload className="h-5 w-5 text-teal-muted" /> CSV Drive-Test Importer
+            </div>
+            <p className="mt-1 text-[11px] text-ink-soft">
+              Upload real Android signal logs (max 2 MB, 5,000 rows). Stored separately from demo data for verified
+              Measured classifications.
+            </p>
+            <p className="mt-2 rounded-xl bg-sage-50 px-2.5 py-1.5 font-mono text-[10px] text-ink-soft">
+              operator,technology,timestamp,latitude,longitude,signal_dbm
+            </p>
+            {dbSummary && (
+              <p className="mt-2 text-[11px] font-medium text-teal-deep">
+                Verified drive-test rows in DB: <strong>{dbSummary.totalCount}</strong>
+              </p>
+            )}
+            <div className="mt-3 space-y-2.5 text-xs">
+              <input
+                type="file"
+                accept=".csv,text/csv"
+                onChange={(e) => {
+                  setCsvFile(e.target.files?.[0] || null);
+                  setCsvError(null);
+                }}
+                className="w-full rounded-xl border border-sage-400/25 bg-white px-3 py-2 text-[11px] text-ink-soft file:mr-2.5 file:rounded-lg file:border-0 file:bg-sage-100 file:px-2.5 file:py-1 file:text-[11px] file:font-bold file:text-teal-deep"
+              />
+              <button
+                type="submit"
+                disabled={csvImporting || !csvFile}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-teal-muted py-2.5 font-bold text-white transition hover:bg-teal-deep disabled:opacity-60"
+              >
+                {csvImporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
+                {csvImporting ? 'Validating & Importing…' : 'Import CSV'}
+              </button>
+              {csvError && <p className="text-[11px] font-semibold text-coral-deep">{csvError}</p>}
+              {csvResult && (
+                <div className="space-y-2 rounded-xl border border-sage-300/60 bg-sage-50/90 p-3 text-[11px]">
+                  <div className="flex flex-wrap gap-x-3 gap-y-1 font-semibold text-ink">
+                    <span className="text-teal-deep">Imported: {csvResult.importedCount}</span>
+                    <span>Duplicates skipped: {csvResult.duplicateCount}</span>
+                    <span className={csvResult.rejectedCount > 0 ? 'text-coral-deep' : ''}>
+                      Rejected: {csvResult.rejectedCount}
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-ink-soft">
+                    Operators:{' '}
+                    {Object.entries(csvResult.operatorsSummary)
+                      .map(([op, count]) => `${op}: ${count}`)
+                      .join(' · ')}
+                  </p>
+                  {csvResult.rejectedRows.length > 0 && (
+                    <div className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-coral/25 bg-white p-2 text-[10px] text-coral-deep">
+                      {csvResult.rejectedRows.map((rr) => (
+                        <p key={`${rr.row}-${rr.reason}`}>
+                          <strong>Row #{rr.row}:</strong> {rr.reason}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </form>
 
