@@ -34,15 +34,16 @@ export const CommunityMapPage: React.FC = () => {
       tech,
       signalDbm: quality === 'no_signal' ? null : signalDbm,
       quality,
-      throughputMbps: quality === 'excellent' ? 54 : quality === 'moderate' ? 12 : quality === 'weak' ? 1.2 : 0,
-      latencyMs: quality === 'no_signal' ? null : quality === 'excellent' ? 24 : 58,
-      packetLossPct: quality === 'no_signal' ? 100 : quality === 'weak' ? 8.5 : 0.7,
+      // Do NOT fabricate throughput, latency, or packet loss in browser web forms
+      throughputMbps: null,
+      latencyMs: null,
+      packetLossPct: null,
       areaLabel: areaLabel.trim() || currentSegment.name,
-      dataQuality: 'Community Submitted',
+      dataQuality: 'User Self-Report',
       approxLat: Number(currentSegment.lat.toFixed(2)),
       approxLng: Number(currentSegment.lng.toFixed(2)),
     });
-    setNotice('Report added using rounded approximate cell area (~1.1 km grid).');
+    setNotice('Self-report submitted using rounded approximate cell area (~1.1 km grid). Unmeasured speed/latency metrics are left empty.');
   };
 
   return (
@@ -89,7 +90,7 @@ export const CommunityMapPage: React.FC = () => {
                     </span>
                   </div>
                   <p className="mt-0.5 text-[11px] text-ink-soft">
-                    {r.contributor} · {r.operator} {r.tech} · {r.signalDbm ? `${r.signalDbm} dBm` : 'No signal'} ·{' '}
+                    {r.contributor} · {r.operator} {r.tech} · {r.signalDbm != null ? `${r.signalDbm} dBm` : 'No reading'} ·{' '}
                     {r.timestamp}
                   </p>
                   <p className="text-[10px] text-ink-muted">

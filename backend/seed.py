@@ -37,6 +37,7 @@ from database import (
     UserThemeSettings,
 )
 from security import hash_password
+from signal_policy import classify_signal_dbm
 
 DEMO_USER_ID = "usr-demo-kaviya"
 
@@ -467,14 +468,8 @@ SIGNAL_SERIES = [
 ]
 
 
-def _signal_quality_from_dbm(dbm: int) -> str:
-    if dbm < -112:
-        return "no_signal"
-    if dbm < -98:
-        return "weak"
-    if dbm < -84:
-        return "moderate"
-    return "excellent"
+def _signal_quality_from_dbm(dbm: int, tech: str = "4G") -> str:
+    return classify_signal_dbm(dbm, tech)
 
 
 def seed_database() -> dict:

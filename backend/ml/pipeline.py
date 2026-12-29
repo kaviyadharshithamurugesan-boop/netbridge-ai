@@ -25,6 +25,8 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from signal_policy import classify_signal_dbm
+
 try:
     from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
     from sklearn.metrics import accuracy_score, f1_score, mean_absolute_error, mean_squared_error, precision_score, recall_score
@@ -103,8 +105,9 @@ def generate_synthetic_dataset(n_samples: int = 1600, seed: int = 42) -> pd.Data
         + rng.normal(0.0, 4.2, size=n_samples)
     ).clip(-128, -52)
 
-    quality_idx = np.digitize(signal_dbm, bins=[-112, -98, -84])  # 0..3
-    dead_zone = (signal_dbm < -112).astype(int)
+    quality_map = {"no_signal": 0, "weak": 1, "moderate": 2, "excellent": 3}
+    quality_idx = np.array([quality_map.get(classify_signal_dbm(float(v), "4G"), 0) for v in signal_dbm])
+    dead_zone = (signal_dbm < -114.0).astype(int)
 
     return pd.DataFrame(
         {
@@ -266,16 +269,15 @@ class NetworkCoverageModel:
             base_conf = 0.78 - 0.16 * features.terrain_obstruction - 0.07 * min(features.tower_distance_km / 15.0, 1.0)
 
         sig_int = int(max(-128, min(-52, round(sig))))
-        if sig_int < -112 or dz_prob > 0.65:
+        quality = classify_signal_dbm(sig_int, "4G")
+        if quality == "no_signal" or dz_prob > 0.65:
             quality = "no_signal"
             tech = "None"
             risk = "Critical"
-        elif sig_int < -98:
-            quality = "weak"
+        elif quality == "weak":
             tech = "2G/3G"
             risk = "High"
-        elif sig_int < -84:
-            quality = "moderate"
+        elif quality == "moderate":
             tech = "4G"
             risk = "Moderate"
         else:

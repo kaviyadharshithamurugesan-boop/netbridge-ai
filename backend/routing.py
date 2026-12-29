@@ -24,10 +24,16 @@ from config import (
     OPENROUTESERVICE_GEOCODE_BASE_URL,
 )
 from ml.pipeline import OPERATORS, NetworkCoverageModel, SegmentFeatures
+from signal_policy import (
+    MATCH_RADIUS_KM,
+    MAX_MEASUREMENT_AGE_DAYS,
+    POLICY_VERSION,
+    QUALITY_RANK,
+    evaluate_segment_operators,
+)
 
 TIMEOUT_SECONDS = 20.0
 MAX_POLYLINE_POINTS_TOTAL = 1800
-COMMUNITY_MATCH_RADIUS_KM = 6.0
 
 
 @dataclass
@@ -277,70 +283,7 @@ def _segment_terrain_features(
 
     forest_est = round(max(0.05, min(0.95, 0.08 + 0.34 * norm_elev + 0.28 * norm_slope + 0.22 * norm_curve)), 2)
     obstruction_est = round(max(0.05, min(0.95, 0.08 + 0.28 * norm_elev + 0.34 * norm_slope + 0.26 * norm_curve)), 2)
-    tower_dist_est = round(max(0.8, min(18.0, 1.4 + 4.2 * norm_elev + 2.8 * norm_slope + 1.8 * norm_curve)), 2)
-    return (avg_elev, slope_pct, curvature_deg_per_km, forest_est, obstruction_est if obstruction_est >= 0 else tower_dist_est)
-
-
-def _quality_from_dbm(dbm: int) -> str:
-    if dbm <= -114:
-        return "no_signal"
-    if dbm <= -100:
-        return "weak"
-    if dbm <= -86:
-        return "moderate"
-    return "excellent"
-
-
-def _tech_from_dbm(op: str, dbm: int) -> str:
-    if dbm <= -114:
-        return "None"
-    if dbm <= -104:
-        return "2G" if op == "BSNL" else "3G"
-    if dbm <= -88:
-        return "4G"
-    return "4G" if op == "BSNL" else "5G"
-
-
-def _blend_community_reports(
-    anchor_lat: float,
-    anchor_lng: float,
-    op_scores: Dict[str, Dict[str, Any]],
-    community_reports: Optional[List[Dict[str, Any]]],
-) -> Tuple[int, Optional[str]]:
-    """Blend nearby real non-demo community field measurements via inverse-distance weighting."""
-    if not community_reports:
-        return (0, None)
-    matched_by_op: Dict[str, List[Tuple[float, int]]] = {}
-    total_matches = 0
-    for rep in community_reports:
-        if rep.get("is_demo"):
-            continue
-        rlat = rep.get("approx_lat")
-        rlng = rep.get("approx_lng")
-        rdbm = rep.get("signal_dbm")
-        rop = rep.get("operator")
-        if rlat is None or rlng is None or rdbm is None or rop not in op_scores:
-            continue
-        d_km = _step_distance_km((anchor_lat, anchor_lng, None), (float(rlat), float(rlng), None))
-        if d_km <= COMMUNITY_MATCH_RADIUS_KM:
-            matched_by_op.setdefault(str(rop), []).append((d_km, int(rdbm)))
-            total_matches += 1
-    if total_matches == 0:
-        return (0, None)
-    for op, hits in matched_by_op.items():
-        w_sum = 0.0
-        val_sum = 0.0
-        for d_km, dbm in hits:
-            w = 1.0 / max(0.25, d_km)
-            w_sum += w
-            val_sum += w * dbm
-        avg_dbm = int(round(val_sum / w_sum))
-        op_scores[op] = {
-            "quality": _quality_from_dbm(avg_dbm),
-            "dbm": avg_dbm,
-            "tech": _tech_from_dbm(op, avg_dbm),
-        }
-    return (total_matches, f"Measured (Community, n={total_matches})")
+    return (avg_elev, slope_pct, curvature_deg_per_km, forest_est, obstruction_est)
 
 
 def build_route_from_ors_feature(
@@ -420,9 +363,12 @@ def build_route_from_ors_feature(
     rid = route_id or f"rt-{uuid.uuid4().hex[:10]}"
     built_segments: List[Dict[str, Any]] = []
     op_totals: Dict[str, int] = {op: 0 for op in OPERATORS}
-    quality_rank = {"no_signal": 0, "weak": 1, "moderate": 2, "excellent": 3}
+    op_measured_counts: Dict[str, int] = {op: 0 for op in OPERATORS}
     dead_zone_count = 0
+    measured_segment_count = 0
+    insufficient_segment_count = 0
     risk_acc = 0.0
+    risk_samples = 0
 
     for i in range(len(seg_bounds_idx) - 1):
         i_start = seg_bounds_idx[i]
@@ -462,8 +408,8 @@ def build_route_from_ors_feature(
         norm_curve = max(0.0, min(1.0, curve_deg_km / 180.0))
         tower_dist_est = round(max(0.8, min(18.0, 1.4 + 4.2 * norm_elev + 2.8 * norm_slope + 1.8 * norm_curve)), 2)
 
-        op_scores: Dict[str, Dict[str, Any]] = {}
-        op_preds: Dict[str, Any] = {}
+        # Optional demo model hint (kept strictly SEPARATE from real measured evidence!)
+        model_hints: Dict[str, Dict[str, Any]] = {}
         for op in OPERATORS:
             pred = model.predict(
                 SegmentFeatures(
@@ -476,40 +422,63 @@ def build_route_from_ors_feature(
                     hour_of_day=12,
                 )
             )
-            op_preds[op] = pred
-            op_scores[op] = {
+            model_hints[op] = {
                 "quality": pred.predicted_quality,
                 "dbm": pred.predicted_signal_dbm,
                 "tech": pred.predicted_tech,
+                "deadZoneProbability": round(float(pred.dead_zone_probability), 3),
+                "source": "Predicted (Terrain + AI Demo Model)",
+                "isDemoModel": True,
             }
 
-        # Blend real non-demo community field measurements within 6 km if available
-        comm_hits, comm_source = _blend_community_reports(
-            anchor_pt[0], anchor_pt[1], op_scores, community_reports
+        # Strict per-operator & per-tech evaluation of real non-demo measurements (radius + recency validated)
+        evaluated = evaluate_segment_operators(
+            anchor_pt[0],
+            anchor_pt[1],
+            community_reports,
+            model_hints=model_hints,
         )
+        op_scores = evaluated["operatorScores"]
+        eff_quality = evaluated["segmentQuality"]
+        eff_tech = evaluated["segmentTech"]
+        eff_dbm = evaluated["segmentDbm"]
+        seg_source = evaluated["segmentSource"]
+        seg_conf = evaluated["segmentConfidence"]
+        seg_sample_count = evaluated["segmentSampleCount"]
+        measured_ops = evaluated["measuredOperators"]
 
-        best_op = "Airtel"
-        best_rank = -1
-        best_dbm = -130
-        best_pred = None
-        for op in OPERATORS:
-            sc = op_scores[op]
-            rank = quality_rank.get(sc["quality"], 0)
-            op_totals[op] += rank
-            if rank > best_rank or (rank == best_rank and sc["dbm"] > best_dbm):
-                best_rank = rank
-                best_dbm = sc["dbm"]
-                best_op = op
-                best_pred = op_preds[op]
+        for op in measured_ops:
+            op_measured_counts[op] += op_scores[op]["sampleCount"]
+            op_totals[op] += max(0, QUALITY_RANK.get(op_scores[op]["quality"], 0))
 
-        assert best_pred is not None
-        eff_quality = op_scores[best_op]["quality"]
-        eff_tech = op_scores[best_op]["tech"]
-        eff_dbm = op_scores[best_op]["dbm"]
-        if eff_quality == "no_signal":
-            dead_zone_count += 1
-        risk_acc += best_pred.dead_zone_probability * 100.0
-        seg_source = comm_source if comm_source else "Predicted (Terrain + AI Demo Model)"
+        if eff_quality == "insufficient_data":
+            insufficient_segment_count += 1
+        else:
+            measured_segment_count += 1
+            if eff_quality == "no_signal":
+                dead_zone_count += 1
+                risk_acc += 95.0
+            elif eff_quality == "weak":
+                risk_acc += 65.0
+            elif eff_quality == "moderate":
+                risk_acc += 30.0
+            else:
+                risk_acc += 8.0
+            risk_samples += 1
+
+        if measured_ops:
+            note_text = (
+                f"HeiGIT road segment ({start_km}–{end_km} km · slope {slope_pct:.1f}% · "
+                f"curvature {curve_deg_km:.0f}°/km). Measured operators: {', '.join(measured_ops)} "
+                f"({seg_sample_count} fresh sample(s) within {MATCH_RADIUS_KM} km & {int(MAX_MEASUREMENT_AGE_DAYS)} days). "
+                "Unmeasured operators remain labelled Insufficient Data."
+            )
+        else:
+            note_text = (
+                f"HeiGIT road segment ({start_km}–{end_km} km · slope {slope_pct:.1f}% · "
+                f"curvature {curve_deg_km:.0f}°/km). No verified real measurements within {MATCH_RADIUS_KM} km "
+                f"and {int(MAX_MEASUREMENT_AGE_DAYS)} days — labelled Insufficient Data (not a fake prediction)."
+            )
 
         built_segments.append(
             {
@@ -520,30 +489,33 @@ def build_route_from_ors_feature(
                 "quality": eff_quality,
                 "tech": eff_tech,
                 "signalDbm": eff_dbm,
-                "confidence": round(min(0.96, float(best_pred.confidence_score) + (0.12 if comm_hits > 0 else 0.0)), 2),
+                "confidence": seg_conf,
+                "sampleCount": seg_sample_count,
+                "measuredOperators": measured_ops,
                 "source": seg_source,
                 "lat": anchor_pt[0],
                 "lng": anchor_pt[1],
                 "elevationM": elev_m,
                 "operatorScores": op_scores,
                 "geometry": slice_latlng,
-                "note": (
-                    f"Exact HeiGIT road segment ({start_km}–{end_km} km · slope {slope_pct:.1f}% · "
-                    f"curvature {curve_deg_km:.0f}°/km"
-                    + (f" · {comm_hits} community field sample(s))." if comm_hits > 0 else "). ")
-                    + (
-                        "Blended with nearby community field measurements."
-                        if comm_hits > 0
-                        else "Estimated from real elevation/slope/curvature via AI Demo Model — not live carrier telemetry."
-                    )
-                ),
+                "note": note_text,
             }
         )
 
     full_polyline = _downsample_slice([[p[0], p[1]] for p in pts], MAX_POLYLINE_POINTS_TOTAL)
-    avg_risk = int(round(max(5, min(95, risk_acc / max(1, len(built_segments))))))
-    safety_score = int(round(max(10, min(98, 100 - avg_risk * 0.65))))
-    recommended_op = max(OPERATORS, key=lambda op: op_totals[op])
+    if risk_samples > 0:
+        avg_risk = int(round(max(5, min(95, risk_acc / risk_samples))))
+        safety_score = int(round(max(10, min(98, 100 - avg_risk * 0.65))))
+    else:
+        avg_risk = 0
+        safety_score = 0
+
+    any_measured = any(cnt > 0 for cnt in op_measured_counts.values())
+    recommended_op = (
+        max(OPERATORS, key=lambda op: (op_totals[op], op_measured_counts[op]))
+        if any_measured
+        else "Insufficient Data"
+    )
 
     origin_short = origin.label.split(",")[0].strip()
     dest_short = destination.label.split(",")[0].strip()
@@ -559,6 +531,10 @@ def build_route_from_ors_feature(
         "safetyScore": safety_score,
         "deadZoneCount": dead_zone_count,
         "recommendedOperator": recommended_op,
+        "measuredSegmentCount": measured_segment_count,
+        "insufficientSegmentCount": insufficient_segment_count,
+        "hasInsufficientData": insufficient_segment_count > 0,
+        "thresholdPolicy": POLICY_VERSION,
         "terrain": f"OpenRouteService Road Route · {len(built_segments)} segments",
         "saved": True,
         "lastTravelled": "Planned just now",

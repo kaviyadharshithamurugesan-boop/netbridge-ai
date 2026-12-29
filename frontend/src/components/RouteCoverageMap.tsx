@@ -72,9 +72,11 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
     }
 
     route.segments.forEach((seg, idx) => {
-      const q =
-        selectedOperator === 'Best' ? seg.quality : seg.operatorScores[selectedOperator].quality;
+      const opEntry = selectedOperator === 'Best' ? null : seg.operatorScores[selectedOperator];
+      const q = opEntry ? opEntry.quality : seg.quality;
       const color = SIGNAL_META[q].color;
+      const isNoSig = q === 'no_signal';
+      const isUnknown = q === 'insufficient_data';
       if (!(route.geometry && route.geometry.length >= 2)) {
         coords.push([seg.lat, seg.lng]);
       }
@@ -82,9 +84,9 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
       if (seg.geometry && seg.geometry.length >= 2) {
         L.polyline(seg.geometry, {
           color,
-          weight: q === 'no_signal' ? 8 : 6,
-          opacity: 0.92,
-          dashArray: q === 'no_signal' ? '10 8' : undefined,
+          weight: isNoSig ? 8 : isUnknown ? 5 : 6,
+          opacity: isUnknown ? 0.78 : 0.92,
+          dashArray: isNoSig ? '10 8' : isUnknown ? '4 8' : undefined,
         }).addTo(group);
       } else if (idx < route.segments.length - 1) {
         const next = route.segments[idx + 1];
@@ -95,29 +97,41 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
           ],
           {
             color,
-            weight: q === 'no_signal' ? 8 : 6,
-            opacity: 0.9,
-            dashArray: q === 'no_signal' ? '10 8' : undefined,
+            weight: isNoSig ? 8 : isUnknown ? 5 : 6,
+            opacity: isUnknown ? 0.78 : 0.9,
+            dashArray: isNoSig ? '10 8' : isUnknown ? '4 8' : undefined,
           },
         ).addTo(group);
       }
 
       const isActive = idx === activeSegmentIndex;
       const marker = L.circleMarker([seg.lat, seg.lng], {
-        radius: isActive ? 10 : q === 'no_signal' ? 8 : 6,
+        radius: isActive ? 10 : isNoSig ? 8 : 6,
         color: '#ffffff',
         weight: isActive ? 3 : 2,
         fillColor: color,
-        fillOpacity: 1,
+        fillOpacity: isUnknown ? 0.85 : 1,
       }).addTo(group);
+
+      const dbmVal = opEntry ? opEntry.dbm : seg.signalDbm;
+      const techVal = opEntry ? opEntry.tech : seg.tech;
+      const srcVal = (opEntry && opEntry.source) || seg.source;
+      const confVal = opEntry && typeof opEntry.confidence === 'number' ? opEntry.confidence : seg.confidence;
+      const nVal = opEntry && typeof opEntry.sampleCount === 'number' ? opEntry.sampleCount : seg.sampleCount;
+      const readingText =
+        q === 'insufficient_data'
+          ? 'No verified readings yet'
+          : `${techVal} · ${SIGNAL_META[q].label}${dbmVal != null ? ` (${dbmVal} dBm)` : ''}`;
+      const confText =
+        q === 'insufficient_data'
+          ? srcVal
+          : `${srcVal}${nVal != null ? ` · n=${nVal}` : ''} · Conf ${Math.round(confVal * 100)}%`;
 
       marker.bindTooltip(
         `<div style="font-family:sans-serif;font-size:12px;">
           <strong>${seg.name}</strong><br/>
-          ${selectedOperator === 'Best' ? seg.tech : seg.operatorScores[selectedOperator].tech} · ${
-          SIGNAL_META[q].label
-        } (${selectedOperator === 'Best' ? seg.signalDbm : seg.operatorScores[selectedOperator].dbm} dBm)<br/>
-          <span style="color:#666">${seg.source} · Conf ${Math.round(seg.confidence * 100)}%</span>
+          ${readingText}<br/>
+          <span style="color:#666">${confText}</span>
         </div>`,
         { direction: 'top', offset: [0, -6] },
       );
@@ -129,9 +143,9 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
       // Approximate cell-tower radius ring for the active segment (GPS-free visual honesty)
       if (isActive) {
         L.circle([seg.lat, seg.lng], {
-          radius: q === 'no_signal' ? 1200 : 420,
-          color: q === 'no_signal' ? '#D96B52' : '#3E7B78',
-          fillColor: q === 'no_signal' ? '#D96B52' : '#7A9E7E',
+          radius: isNoSig ? 1200 : 420,
+          color: isNoSig ? '#D96B52' : isUnknown ? '#7D8B80' : '#3E7B78',
+          fillColor: isNoSig ? '#D96B52' : isUnknown ? '#7D8B80' : '#7A9E7E',
           fillOpacity: 0.16,
           weight: 1.5,
           dashArray: '5 5',
@@ -271,9 +285,15 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
 
       {/* Legend strip */}
       <div className="flex flex-wrap items-center gap-3 border-t border-sage-400/20 bg-white/90 px-4 py-2 text-[11px] font-medium text-ink-soft">
-        {(['excellent', 'moderate', 'weak', 'no_signal'] as const).map((q) => (
+        {(['excellent', 'moderate', 'weak', 'no_signal', 'insufficient_data'] as const).map((q) => (
           <span key={q} className="inline-flex items-center gap-1.5">
-            <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: SIGNAL_META[q].color }} />
+            <span
+              className="h-2.5 w-2.5 rounded-full"
+              style={{
+                backgroundColor: SIGNAL_META[q].color,
+                border: q === 'insufficient_data' ? '1px dashed #4F5D52' : undefined,
+              }}
+            />
             {SIGNAL_META[q].label}
           </span>
         ))}
