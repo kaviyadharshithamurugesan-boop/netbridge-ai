@@ -11,6 +11,7 @@ IMPORTANT SAFETY & HONESTY RULES:
 from __future__ import annotations
 
 import math
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -146,34 +147,177 @@ def _map_ors_error(resp: httpx.Response, context: str) -> HTTPException:
     )
 
 
-async def geocode_place(client: httpx.AsyncClient, query: str, api_key: str) -> GeocodedPlace:
-    """Resolve a free-text place name to verified `[lat, lng]` coordinates via HeiGIT Pelias v1 geocoding."""
-    url = f"{OPENROUTESERVICE_GEOCODE_BASE_URL}/search"
+_COORD_TEXT_RE = re.compile(r"^\s*([+-]?\d{1,2}(?:\.\d+)?)\s*[,\s]\s*([+-]?\d{1,3}(?:\.\d+)?)\s*$")
+
+
+def parse_lat_lng_text(raw: Optional[str]) -> Optional[Tuple[float, float]]:
+    """Parse exact 'lat, lng' or 'lat lng' coordinate text into validated (lat, lng)."""
+    if not raw:
+        return None
+    m = _COORD_TEXT_RE.match(str(raw))
+    if not m:
+        return None
+    lat = float(m.group(1))
+    lng = float(m.group(2))
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        return None
+    return (round(lat, 6), round(lng, 6))
+
+
+def _feature_to_suggestion(feat: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    geom = feat.get("geometry") or {}
+    coords = geom.get("coordinates") or []
+    if len(coords) < 2:
+        return None
+    lat, lng = _validate_lat_lng(float(coords[1]), float(coords[0]))
+    props = feat.get("properties") or {}
+    label = str(props.get("label") or props.get("name") or f"{lat:.5f}, {lng:.5f}")
+    return {
+        "label": label,
+        "name": str(props.get("name") or label.split(",")[0].strip()),
+        "locality": str(props.get("locality") or props.get("county") or ""),
+        "region": str(props.get("region") or ""),
+        "country": str(props.get("country") or ""),
+        "lat": lat,
+        "lng": lng,
+    }
+
+
+async def autocomplete_places(
+    client: httpx.AsyncClient,
+    query: str,
+    api_key: str,
+    size: int = 6,
+) -> List[Dict[str, Any]]:
+    """Return multiple India-biased place suggestions from HeiGIT Pelias v1 autocomplete/search."""
+    q = query.strip()
+    if len(q) < 2:
+        return []
+    limit = max(1, min(10, int(size)))
+
+    # If user typed raw coordinates, return them immediately as an exact option
+    parsed = parse_lat_lng_text(q)
+    if parsed is not None:
+        plat, plng = parsed
+        return [
+            {
+                "label": f"Exact Coordinates ({plat:.5f}, {plng:.5f})",
+                "name": f"{plat:.5f}, {plng:.5f}",
+                "locality": "Manual coordinate entry",
+                "region": "",
+                "country": "",
+                "lat": plat,
+                "lng": plng,
+            }
+        ]
+
+    headers = {"Authorization": api_key, "Accept": "application/json"}
+    results: List[Dict[str, Any]] = []
+
+    async def _query_pelias(endpoint: str, with_india_boundary: bool) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {
+            "text": q,
+            "size": limit,
+            "focus.point.lat": 11.0168,
+            "focus.point.lon": 76.9558,
+        }
+        if with_india_boundary:
+            params["boundary.country"] = "IND"
+        try:
+            resp = await client.get(f"{OPENROUTESERVICE_GEOCODE_BASE_URL}/{endpoint}", params=params, headers=headers)
+        except httpx.TimeoutException:
+            raise HTTPException(status_code=504, detail=f"Location search timed out for '{q}'.")
+        except httpx.RequestError as exc:
+            raise HTTPException(status_code=502, detail=f"Could not reach geocoding API: {type(exc).__name__}.")
+        if resp.status_code != 200:
+            raise _map_ors_error(resp, f"searching '{q}'")
+        feats = (resp.json().get("features") or []) if resp.content else []
+        out: List[Dict[str, Any]] = []
+        seen: set[Tuple[float, float]] = set()
+        for feat in feats:
+            sug = _feature_to_suggestion(feat)
+            if not sug:
+                continue
+            key = (round(sug["lat"], 4), round(sug["lng"], 4))
+            if key not in seen:
+                seen.add(key)
+                out.append(sug)
+        return out
+
+    # Prefer India-restricted autocomplete first, then India search, then global search fallback
+    results = await _query_pelias("autocomplete", with_india_boundary=True)
+    if not results:
+        results = await _query_pelias("search", with_india_boundary=True)
+    if not results:
+        results = await _query_pelias("search", with_india_boundary=False)
+    return results[:limit]
+
+
+async def reverse_geocode_point(
+    client: httpx.AsyncClient,
+    lat: float,
+    lng: float,
+    api_key: str,
+) -> GeocodedPlace:
+    """Resolve exact [lat, lng] to a readable label via HeiGIT Pelias v1 reverse geocoding."""
+    vlat, vlng = _validate_lat_lng(lat, lng)
+    fallback_label = f"{vlat:.5f}, {vlng:.5f}"
     try:
         resp = await client.get(
-            url,
-            params={"text": query.strip(), "size": 3},
-            headers={
-                "Authorization": api_key,
-                "Accept": "application/json",
-            },
+            f"{OPENROUTESERVICE_GEOCODE_BASE_URL}/reverse",
+            params={"point.lat": vlat, "point.lon": vlng, "size": 1},
+            headers={"Authorization": api_key, "Accept": "application/json"},
         )
-    except httpx.TimeoutException:
-        raise HTTPException(
-            status_code=504,
-            detail=f"Geocoding timed out while searching for '{query}'. Please try again.",
-        )
-    except httpx.RequestError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Could not reach OpenRouteService geocoding API: {type(exc).__name__}.",
-        )
+    except (httpx.TimeoutException, httpx.RequestError):
+        return GeocodedPlace(label=fallback_label, lat=vlat, lng=vlng)
 
     if resp.status_code != 200:
-        raise _map_ors_error(resp, f"geocoding '{query}'")
+        return GeocodedPlace(label=fallback_label, lat=vlat, lng=vlng)
+    feats = resp.json().get("features") or []
+    if not feats:
+        return GeocodedPlace(label=fallback_label, lat=vlat, lng=vlng)
+    props = feats[0].get("properties") or {}
+    label = str(props.get("label") or props.get("name") or fallback_label)
+    return GeocodedPlace(label=label, lat=vlat, lng=vlng)
 
-    data = resp.json()
-    features = data.get("features") or []
+
+async def geocode_place(client: httpx.AsyncClient, query: str, api_key: str) -> GeocodedPlace:
+    """Resolve a free-text place name to verified `[lat, lng]` coordinates via HeiGIT Pelias v1 geocoding."""
+    parsed = parse_lat_lng_text(query)
+    if parsed is not None:
+        return await reverse_geocode_point(client, parsed[0], parsed[1], api_key)
+
+    url = f"{OPENROUTESERVICE_GEOCODE_BASE_URL}/search"
+    headers = {"Authorization": api_key, "Accept": "application/json"}
+
+    async def _search(with_india_boundary: bool) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {
+            "text": query.strip(),
+            "size": 3,
+            "focus.point.lat": 11.0168,
+            "focus.point.lon": 76.9558,
+        }
+        if with_india_boundary:
+            params["boundary.country"] = "IND"
+        try:
+            resp = await client.get(url, params=params, headers=headers)
+        except httpx.TimeoutException:
+            raise HTTPException(
+                status_code=504,
+                detail=f"Geocoding timed out while searching for '{query}'. Please try again.",
+            )
+        except httpx.RequestError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not reach OpenRouteService geocoding API: {type(exc).__name__}.",
+            )
+        if resp.status_code != 200:
+            raise _map_ors_error(resp, f"geocoding '{query}'")
+        return (resp.json().get("features") or []) if resp.content else []
+
+    features = await _search(with_india_boundary=True)
+    if not features:
+        features = await _search(with_india_boundary=False)
     if not features:
         raise HTTPException(
             status_code=404,
@@ -525,6 +669,8 @@ def build_route_from_ors_feature(
         "name": f"{origin_short} → {dest_short}",
         "origin": origin.label,
         "destination": destination.label,
+        "originCoords": [origin.lat, origin.lng],
+        "destinationCoords": [destination.lat, destination.lng],
         "distanceKm": distance_km,
         "etaMinutes": eta_minutes,
         "riskScore": avg_risk,
@@ -551,20 +697,39 @@ async def plan_real_road_route(
     model: NetworkCoverageModel,
     transport: Optional[httpx.AsyncBaseTransport] = None,
     community_reports: Optional[List[Dict[str, Any]]] = None,
+    origin_coords: Optional[Tuple[float, float]] = None,
+    destination_coords: Optional[Tuple[float, float]] = None,
+    origin_label: Optional[str] = None,
+    destination_label: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """End-to-end geocoding + road-network route planning + exact-coordinate coverage segmentation."""
+    """End-to-end exact-coordinate or geocoded road-network route planning + aligned coverage segmentation."""
     api_key = _require_api_key()
-    o_clean = origin_text.strip()
-    d_clean = destination_text.strip()
-    if len(o_clean) < 2 or len(d_clean) < 2:
-        raise HTTPException(
-            status_code=400,
-            detail="Please enter both a valid Start Location and Destination.",
-        )
+    o_clean = (origin_text or "").strip()
+    d_clean = (destination_text or "").strip()
+    if origin_coords is None and len(o_clean) < 2:
+        raise HTTPException(status_code=400, detail="Please enter or select a valid Start Location.")
+    if destination_coords is None and len(d_clean) < 2:
+        raise HTTPException(status_code=400, detail="Please enter or select a valid Destination.")
 
     async with httpx.AsyncClient(timeout=TIMEOUT_SECONDS, transport=transport) as client:
-        origin = await geocode_place(client, o_clean, api_key)
-        destination = await geocode_place(client, d_clean, api_key)
+        if origin_coords is not None:
+            olat, olng = _validate_lat_lng(origin_coords[0], origin_coords[1])
+            if origin_label and origin_label.strip():
+                origin = GeocodedPlace(label=origin_label.strip(), lat=olat, lng=olng)
+            else:
+                origin = await reverse_geocode_point(client, olat, olng, api_key)
+        else:
+            origin = await geocode_place(client, o_clean, api_key)
+
+        if destination_coords is not None:
+            dlat, dlng = _validate_lat_lng(destination_coords[0], destination_coords[1])
+            if destination_label and destination_label.strip():
+                destination = GeocodedPlace(label=destination_label.strip(), lat=dlat, lng=dlng)
+            else:
+                destination = await reverse_geocode_point(client, dlat, dlng, api_key)
+        else:
+            destination = await geocode_place(client, d_clean, api_key)
+
         if abs(origin.lat - destination.lat) < 1e-5 and abs(origin.lng - destination.lng) < 1e-5:
             raise HTTPException(
                 status_code=400,

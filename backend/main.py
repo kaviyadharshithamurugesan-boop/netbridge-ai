@@ -29,6 +29,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
@@ -67,7 +68,7 @@ from database import (
 from migrations import run_migrations
 from csv_importer import build_csv_template, build_synthetic_sample_csv, import_drive_test_csv
 from ml.pipeline import NetworkCoverageModel, SegmentFeatures
-from routing import plan_real_road_route
+from routing import autocomplete_places, plan_real_road_route, reverse_geocode_point, _require_api_key
 from signal_policy import classify_signal_dbm, is_dbm_valid, normalize_tech
 from security import (
     create_access_token,
@@ -555,8 +556,12 @@ class RouteCreate(BaseModel):
 
 
 class PlanRouteRequest(BaseModel):
-    origin: str = Field(..., min_length=2, max_length=200)
-    destination: str = Field(..., min_length=2, max_length=200)
+    origin: Optional[str] = Field(None, max_length=240)
+    destination: Optional[str] = Field(None, max_length=240)
+    originCoords: Optional[List[float]] = Field(None, min_length=2, max_length=2)
+    destinationCoords: Optional[List[float]] = Field(None, min_length=2, max_length=2)
+    originLabel: Optional[str] = Field(None, max_length=240)
+    destinationLabel: Optional[str] = Field(None, max_length=240)
 
 
 class CsvImportRequest(BaseModel):
@@ -1097,6 +1102,36 @@ def list_routes(user_id: Optional[str] = None, authorization: Optional[str] = He
     return [_serialize_route(r) for r in rows]
 
 
+@app.get("/api/routing/autocomplete")
+async def routing_autocomplete(
+    q: str = Query(..., min_length=2, max_length=200),
+    limit: int = Query(6, ge=1, le=10),
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """Return multiple India-biased place suggestions via HeiGIT Pelias v1 (never silently auto-picks)."""
+    _resolve_user(db, None, authorization)
+    api_key = _require_api_key()
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        results = await autocomplete_places(client, q, api_key, size=limit)
+    return {"query": q.strip(), "results": results, "gps_used": False}
+
+
+@app.get("/api/routing/reverse")
+async def routing_reverse(
+    lat: float = Query(..., ge=-90.0, le=90.0),
+    lng: float = Query(..., ge=-180.0, le=180.0),
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """Reverse-geocode a user-selected map coordinate into a readable address label (GPS-free)."""
+    _resolve_user(db, None, authorization)
+    api_key = _require_api_key()
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        place = await reverse_geocode_point(client, lat, lng, api_key)
+    return {"lat": place.lat, "lng": place.lng, "label": place.label, "gps_used": False}
+
+
 @app.post("/api/routing/plan")
 async def plan_route_endpoint(
     req: PlanRouteRequest,
@@ -1152,7 +1187,18 @@ async def plan_route_endpoint(
         }
         for r in comm_rows
     ]
-    return await plan_real_road_route(req.origin, req.destination, model, community_reports=combined_reports)
+    o_coords = (float(req.originCoords[0]), float(req.originCoords[1])) if req.originCoords else None
+    d_coords = (float(req.destinationCoords[0]), float(req.destinationCoords[1])) if req.destinationCoords else None
+    return await plan_real_road_route(
+        req.origin or "",
+        req.destination or "",
+        model,
+        community_reports=combined_reports,
+        origin_coords=o_coords,
+        destination_coords=d_coords,
+        origin_label=req.originLabel,
+        destination_label=req.destinationLabel,
+    )
 
 
 @app.post("/api/routes", status_code=201)

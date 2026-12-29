@@ -84,11 +84,23 @@ export interface RouteSegment {
   note?: string;
 }
 
+export interface PlaceSuggestion {
+  label: string;
+  name: string;
+  locality?: string;
+  region?: string;
+  country?: string;
+  lat: number;
+  lng: number;
+}
+
 export interface PlannedRoute {
   id: string;
   name: string;
   origin: string;
   destination: string;
+  originCoords?: [number, number];
+  destinationCoords?: [number, number];
   distanceKm: number;
   etaMinutes: number;
   riskScore: number; // 0-100 (higher = riskier)

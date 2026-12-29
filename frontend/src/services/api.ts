@@ -13,6 +13,7 @@ import {
   CommunityReport,
   EmergencyAlertRecord,
   JourneyDiaryEntry,
+  PlaceSuggestion,
   PlannedRoute,
   PostcardData,
   PrivacySettings,
@@ -163,11 +164,35 @@ export const api = {
     request<TrustedContact>(`/contacts/${id}`, { method: 'PUT', body: JSON.stringify(patch) }),
   deleteContact: (id: string) => request<{ deleted: boolean }>(`/contacts/${id}`, { method: 'DELETE' }),
 
-  // Road-Network Routing (OpenRouteService via FastAPI backend)
-  planRoute: (origin: string, destination: string) =>
+  // Road-Network Routing (OpenRouteService via FastAPI backend — strictly GPS-free)
+  autocompletePlaces: (q: string, limit = 6) =>
+    request<{ query: string; results: PlaceSuggestion[]; gps_used: boolean }>(
+      `/routing/autocomplete?q=${encodeURIComponent(q)}&limit=${limit}`,
+    ),
+  reverseGeocode: (lat: number, lng: number) =>
+    request<{ lat: number; lng: number; label: string; gps_used: boolean }>(
+      `/routing/reverse?lat=${encodeURIComponent(String(lat))}&lng=${encodeURIComponent(String(lng))}`,
+    ),
+  planRoute: (
+    origin: string,
+    destination: string,
+    opts?: {
+      originCoords?: [number, number];
+      destinationCoords?: [number, number];
+      originLabel?: string;
+      destinationLabel?: string;
+    },
+  ) =>
     request<PlannedRoute>('/routing/plan', {
       method: 'POST',
-      body: JSON.stringify({ origin, destination }),
+      body: JSON.stringify({
+        origin,
+        destination,
+        originCoords: opts?.originCoords,
+        destinationCoords: opts?.destinationCoords,
+        originLabel: opts?.originLabel,
+        destinationLabel: opts?.destinationLabel,
+      }),
     }),
 
   // Saved Routes

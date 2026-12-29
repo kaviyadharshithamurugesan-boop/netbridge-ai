@@ -209,13 +209,44 @@ function buildOverlayGeoJson(
   };
 }
 
+export interface MapPinPoint {
+  lat: number;
+  lng: number;
+  label?: string;
+}
+
 interface RouteCoverageMapProps {
   route: PlannedRoute;
   activeSegmentIndex?: number;
   selectedOperator?: OperatorName | 'Best';
   showAiEstimate?: boolean;
+  startPin?: MapPinPoint | null;
+  endPin?: MapPinPoint | null;
+  pickMode?: 'none' | 'start' | 'end';
   height?: string;
   onSelectSegment?: (idx: number) => void;
+  onMapPick?: (lat: number, lng: number, target: 'start' | 'end') => void;
+}
+
+function makePinElement(letter: 'A' | 'B', bg: string, title?: string): HTMLDivElement {
+  const el = document.createElement('div');
+  el.textContent = letter;
+  el.title = title || (letter === 'A' ? 'Start (A)' : 'Destination (B)');
+  el.style.width = '28px';
+  el.style.height = '28px';
+  el.style.borderRadius = '9999px';
+  el.style.background = bg;
+  el.style.color = '#ffffff';
+  el.style.border = '2.5px solid #ffffff';
+  el.style.boxShadow = '0 3px 10px rgba(35, 51, 44, 0.35)';
+  el.style.display = 'flex';
+  el.style.alignItems = 'center';
+  el.style.justifyContent = 'center';
+  el.style.fontFamily = 'Plus Jakarta Sans, sans-serif';
+  el.style.fontSize = '12px';
+  el.style.fontWeight = '800';
+  el.style.cursor = 'pointer';
+  return el;
 }
 
 /**
@@ -229,17 +260,27 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
   activeSegmentIndex = 0,
   selectedOperator = 'Best',
   showAiEstimate = false,
+  startPin = null,
+  endPin = null,
+  pickMode = 'none',
   height = '340px',
   onSelectSegment,
+  onMapPick,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const popupRef = useRef<maplibregl.Popup | null>(null);
+  const startMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const endMarkerRef = useRef<maplibregl.Marker | null>(null);
   const styleReadyRef = useRef(false);
   const lastFittedRouteIdRef = useRef<string | null>(null);
   const lastBoundsRef = useRef<maplibregl.LngLatBounds | null>(null);
   const onSelectSegmentRef = useRef(onSelectSegment);
   onSelectSegmentRef.current = onSelectSegment;
+  const pickModeRef = useRef(pickMode);
+  pickModeRef.current = pickMode;
+  const onMapPickRef = useRef(onMapPick);
+  onMapPickRef.current = onMapPick;
 
   const [schematicMode, setSchematicMode] = useState(false);
   const [bearingDeg, setBearingDeg] = useState(0);
@@ -435,7 +476,18 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
         map.getCanvas().style.cursor = '';
         popup.remove();
       });
+      map.on('click', (e: maplibregl.MapMouseEvent) => {
+        if (pickModeRef.current !== 'none' && onMapPickRef.current) {
+          onMapPickRef.current(
+            Number(e.lngLat.lat.toFixed(6)),
+            Number(e.lngLat.lng.toFixed(6)),
+            pickModeRef.current,
+          );
+        }
+      });
+
       map.on('click', 'route-markers-layer', (e: maplibregl.MapLayerMouseEvent) => {
+        if (pickModeRef.current !== 'none') return;
         const feat = e.features?.[0];
         const idx = Number(feat?.properties?.idx);
         if (Number.isFinite(idx) && onSelectSegmentRef.current) {
@@ -458,6 +510,10 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
     });
 
     return () => {
+      startMarkerRef.current?.remove();
+      startMarkerRef.current = null;
+      endMarkerRef.current?.remove();
+      endMarkerRef.current = null;
       popup.remove();
       map.remove();
       mapRef.current = null;
@@ -472,6 +528,69 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
     if (schematicMode || !mapRef.current) return;
     syncOverlay(mapRef.current);
   }, [schematicMode, syncOverlay]);
+
+  // Sync distinct Start (A) and Destination (B) pins cleanly without disturbing pan/zoom/rotate/tilt
+  useEffect(() => {
+    const map = mapRef.current;
+    if (schematicMode || !map) return;
+
+    const effStart: MapPinPoint | null =
+      startPin ||
+      (route.originCoords
+        ? { lat: route.originCoords[0], lng: route.originCoords[1], label: `Start (A): ${route.origin}` }
+        : route.segments[0]
+          ? { lat: route.segments[0].lat, lng: route.segments[0].lng, label: `Start (A): ${route.origin}` }
+          : null);
+    const lastSeg = route.segments[route.segments.length - 1];
+    const effEnd: MapPinPoint | null =
+      endPin ||
+      (route.destinationCoords
+        ? { lat: route.destinationCoords[0], lng: route.destinationCoords[1], label: `Destination (B): ${route.destination}` }
+        : lastSeg
+          ? { lat: lastSeg.lat, lng: lastSeg.lng, label: `Destination (B): ${route.destination}` }
+          : null);
+
+    if (effStart) {
+      if (!startMarkerRef.current) {
+        startMarkerRef.current = new maplibregl.Marker({
+          element: makePinElement('A', '#2E6A4E', effStart.label),
+          anchor: 'center',
+        })
+          .setLngLat([effStart.lng, effStart.lat])
+          .addTo(map);
+      } else {
+        startMarkerRef.current.setLngLat([effStart.lng, effStart.lat]);
+        startMarkerRef.current.getElement().title = effStart.label || 'Start (A)';
+      }
+    } else {
+      startMarkerRef.current?.remove();
+      startMarkerRef.current = null;
+    }
+
+    if (effEnd) {
+      if (!endMarkerRef.current) {
+        endMarkerRef.current = new maplibregl.Marker({
+          element: makePinElement('B', '#B84B34', effEnd.label),
+          anchor: 'center',
+        })
+          .setLngLat([effEnd.lng, effEnd.lat])
+          .addTo(map);
+      } else {
+        endMarkerRef.current.setLngLat([effEnd.lng, effEnd.lat]);
+        endMarkerRef.current.getElement().title = effEnd.label || 'Destination (B)';
+      }
+    } else {
+      endMarkerRef.current?.remove();
+      endMarkerRef.current = null;
+    }
+  }, [schematicMode, startPin, endPin, route]);
+
+  // Update crosshair cursor while picking Start (A) or Destination (B) on map
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    map.getCanvas().style.cursor = pickMode !== 'none' ? 'crosshair' : '';
+  }, [pickMode, schematicMode]);
 
   const zoomIn = () => mapRef.current?.zoomIn({ duration: 220 });
   const zoomOut = () => mapRef.current?.zoomOut({ duration: 220 });
@@ -686,7 +805,16 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
           </p>
         </div>
       ) : (
-        <div ref={containerRef} style={{ height, width: '100%' }} />
+        <div className="relative">
+          {pickMode !== 'none' && (
+            <div className="pointer-events-none absolute bottom-3 left-1/2 z-[400] -translate-x-1/2 rounded-full border border-teal-muted/40 bg-white/95 px-3.5 py-1.5 text-[11px] font-bold text-teal-deep shadow-md">
+              {pickMode === 'start'
+                ? 'Click anywhere on the map to place Start (A) pin'
+                : 'Click anywhere on the map to place Destination (B) pin'}
+            </div>
+          )}
+          <div ref={containerRef} style={{ height, width: '100%' }} />
+        </div>
       )}
 
       {/* Legend strip */}
