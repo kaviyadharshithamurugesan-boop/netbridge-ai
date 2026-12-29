@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -64,7 +65,7 @@ from database import (
     is_sqlite,
 )
 from migrations import run_migrations
-from csv_importer import import_drive_test_csv
+from csv_importer import build_csv_template, build_synthetic_sample_csv, import_drive_test_csv
 from ml.pipeline import NetworkCoverageModel, SegmentFeatures
 from routing import plan_real_road_route
 from signal_policy import classify_signal_dbm, is_dbm_valid, normalize_tech
@@ -669,8 +670,22 @@ class PredictRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Health, DB Status & Bootstrap Hydration
+# Root, Health, DB Status & Bootstrap Hydration
 # ---------------------------------------------------------------------------
+@app.get("/")
+def root():
+    """Clean root status endpoint with links to health check and API documentation."""
+    return {
+        "service": "NetBridge AI API",
+        "status": "ok",
+        "version": "2.0.0",
+        "health": "/api/health",
+        "docs": "/docs",
+        "openapi": "/openapi.json",
+        "gps_used": False,
+    }
+
+
 @app.get("/api/health")
 def health(db: Session = Depends(get_db)):
     connected = check_db_connection()
@@ -689,7 +704,12 @@ def health(db: Session = Depends(get_db)):
             "sos_records": db.query(EmergencySosRecord).count(),
             "notifications": db.query(Notification).count(),
             "community_reports": db.query(CommunityMeasurement).count(),
-            "drive_test_measurements": db.query(DriveTestMeasurement).count(),
+            "drive_test_measurements": db.query(DriveTestMeasurement)
+            .filter(DriveTestMeasurement.is_demo.is_(False), DriveTestMeasurement.source_type == "drive_test_csv")
+            .count(),
+            "synthetic_sample_measurements": db.query(DriveTestMeasurement)
+            .filter(DriveTestMeasurement.is_demo.is_(True))
+            .count(),
         },
         "model_metrics": model.metrics,
     }
@@ -1087,9 +1107,13 @@ async def plan_route_endpoint(
     _resolve_user(db, None, authorization)
     _ensure_model_ready()
     # Load ONLY verified non-demo measurements: real Drive-Test CSV logs + consented community reports
+    # Synthetic TEST CSV rows (is_demo=True / source_type='synthetic_sample_csv') are strictly EXCLUDED.
     dt_rows = (
         db.query(DriveTestMeasurement)
-        .filter(DriveTestMeasurement.is_demo.is_(False))
+        .filter(
+            DriveTestMeasurement.is_demo.is_(False),
+            DriveTestMeasurement.source_type == "drive_test_csv",
+        )
         .order_by(DriveTestMeasurement.measured_at.desc())
         .limit(2000)
         .all()
@@ -1714,27 +1738,54 @@ def import_csv_measurements(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.get("/api/measurements/template.csv", response_class=PlainTextResponse)
+def download_csv_template():
+    """Download a clean CSV header template for real Android drive-test signal logs."""
+    return PlainTextResponse(
+        content=build_csv_template(),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="netbridge-drive-test-template.csv"'},
+    )
+
+
+@app.get("/api/measurements/sample-synthetic.csv", response_class=PlainTextResponse)
+def download_synthetic_sample_csv():
+    """Download a clearly labelled TEST / SYNTHETIC sample CSV (never treated as real measured data)."""
+    return PlainTextResponse(
+        content=build_synthetic_sample_csv(),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="netbridge-TEST-SYNTHETIC-sample.csv"'},
+    )
+
+
 @app.get("/api/measurements/summary")
 def get_measurements_summary(
     authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db),
 ):
-    """Return counts and operator/technology breakdown for verified drive-test CSV rows."""
+    """Return counts and operator/technology breakdown for real drive-test rows (and isolated synthetic count)."""
     _resolve_user(db, None, authorization)
     rows = (
         db.query(
             DriveTestMeasurement.operator,
             DriveTestMeasurement.technology,
             DriveTestMeasurement.measured_at,
+            DriveTestMeasurement.is_demo,
+            DriveTestMeasurement.source_type,
         )
-        .filter(DriveTestMeasurement.is_demo.is_(False))
         .all()
     )
     op_summary: Dict[str, int] = {"Jio": 0, "Airtel": 0, "Vi": 0, "BSNL": 0}
     tech_summary: Dict[str, int] = {"5G": 0, "4G": 0, "3G": 0, "2G": 0, "None": 0}
+    real_count = 0
+    synthetic_count = 0
     oldest: Optional[datetime] = None
     newest: Optional[datetime] = None
-    for op, tech, ts in rows:
+    for op, tech, ts, is_demo, src_type in rows:
+        if is_demo or src_type != "drive_test_csv":
+            synthetic_count += 1
+            continue
+        real_count += 1
         op_summary[op] = op_summary.get(op, 0) + 1
         tech_summary[tech] = tech_summary.get(tech, 0) + 1
         if ts is not None:
@@ -1743,7 +1794,9 @@ def get_measurements_summary(
             if newest is None or ts > newest:
                 newest = ts
     return {
-        "totalCount": len(rows),
+        "totalCount": real_count,
+        "realCount": real_count,
+        "syntheticCount": synthetic_count,
         "operatorsSummary": op_summary,
         "techSummary": tech_summary,
         "oldestMeasuredAt": oldest.isoformat() if oldest else None,

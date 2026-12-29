@@ -1,6 +1,16 @@
-import React, { useEffect, useRef, useState } from 'react';
-import L from 'leaflet';
-import { Layers, Maximize2, WifiOff } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+import {
+  Compass,
+  Layers,
+  Maximize2,
+  Minus,
+  Plus,
+  RotateCcw,
+  RotateCw,
+  WifiOff,
+} from 'lucide-react';
 import { SIGNAL_META } from '../data/mockData';
 import { OperatorName, PlannedRoute, RouteSegment, SignalQuality } from '../types';
 
@@ -10,6 +20,28 @@ const ESTIMATE_RANK: Record<SignalQuality, number> = {
   weak: 1,
   no_signal: 0,
   insufficient_data: -1,
+};
+
+const OSM_STYLE: maplibregl.StyleSpecification = {
+  version: 8,
+  sources: {
+    osm: {
+      type: 'raster',
+      tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],
+      tileSize: 256,
+      attribution: '&copy; OpenStreetMap contributors · NetBridge AI (GPS-Free)',
+      maxzoom: 19,
+    },
+  },
+  layers: [
+    {
+      id: 'osm-tiles',
+      type: 'raster',
+      source: 'osm',
+      minzoom: 0,
+      maxzoom: 19,
+    },
+  ],
 };
 
 function getSegmentModelEstimate(seg: RouteSegment, selectedOperator: OperatorName | 'Best') {
@@ -27,6 +59,156 @@ function getSegmentModelEstimate(seg: RouteSegment, selectedOperator: OperatorNa
   })[0];
 }
 
+/** Generate a true geodesic approximate circle polygon (in GeoJSON [lng, lat]) for GPS-free cell area ring. */
+function makeApproxCircleGeoJson(
+  lat: number,
+  lng: number,
+  radiusMeters: number,
+  steps = 48,
+): GeoJSON.Feature<GeoJSON.Polygon> {
+  const coords: [number, number][] = [];
+  const earthRadius = 6371000;
+  const latRad = (lat * Math.PI) / 180;
+  for (let i = 0; i <= steps; i++) {
+    const angle = (i / steps) * 2 * Math.PI;
+    const dLat = (radiusMeters * Math.sin(angle)) / earthRadius;
+    const dLng = (radiusMeters * Math.cos(angle)) / (earthRadius * Math.max(0.01, Math.cos(latRad)));
+    coords.push([lng + (dLng * 180) / Math.PI, lat + (dLat * 180) / Math.PI]);
+  }
+  return {
+    type: 'Feature',
+    properties: {},
+    geometry: { type: 'Polygon', coordinates: [coords] },
+  };
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildOverlayGeoJson(
+  route: PlannedRoute,
+  activeSegmentIndex: number,
+  selectedOperator: OperatorName | 'Best',
+  showAiEstimate: boolean,
+) {
+  const lineFeatures: GeoJSON.Feature<GeoJSON.LineString>[] = [];
+  const markerFeatures: GeoJSON.Feature<GeoJSON.Point>[] = [];
+  const bounds = new maplibregl.LngLatBounds();
+  let hasBounds = false;
+
+  if (route.geometry && route.geometry.length >= 2) {
+    for (const [lat, lng] of route.geometry) {
+      bounds.extend([lng, lat]);
+      hasBounds = true;
+    }
+  }
+
+  let activeCircle: GeoJSON.FeatureCollection<GeoJSON.Polygon> = {
+    type: 'FeatureCollection',
+    features: [],
+  };
+
+  route.segments.forEach((seg, idx) => {
+    const opEntry = selectedOperator === 'Best' ? null : seg.operatorScores[selectedOperator];
+    const baseQuality = opEntry ? opEntry.quality : seg.quality;
+    const aiEstimate =
+      showAiEstimate && baseQuality === 'insufficient_data'
+        ? getSegmentModelEstimate(seg, selectedOperator)
+        : null;
+    const isEstimated = Boolean(aiEstimate);
+    const q: SignalQuality = aiEstimate ? aiEstimate.quality : baseQuality;
+    const color = SIGNAL_META[q].color;
+    const isNoSig = q === 'no_signal';
+    const isUnknown = q === 'insufficient_data';
+
+    if (!(route.geometry && route.geometry.length >= 2)) {
+      bounds.extend([seg.lng, seg.lat]);
+      hasBounds = true;
+    }
+
+    const lineStyle = isEstimated ? 'dashed' : isNoSig ? 'nosig' : isUnknown ? 'unknown' : 'solid';
+    if (seg.geometry && seg.geometry.length >= 2) {
+      lineFeatures.push({
+        type: 'Feature',
+        properties: { idx, color, lineStyle },
+        geometry: {
+          type: 'LineString',
+          coordinates: seg.geometry.map(([lat, lng]) => [lng, lat]),
+        },
+      });
+    } else if (idx < route.segments.length - 1) {
+      const next = route.segments[idx + 1];
+      lineFeatures.push({
+        type: 'Feature',
+        properties: { idx, color, lineStyle },
+        geometry: {
+          type: 'LineString',
+          coordinates: [
+            [seg.lng, seg.lat],
+            [next.lng, next.lat],
+          ],
+        },
+      });
+    }
+
+    const dbmVal = aiEstimate ? aiEstimate.dbm : opEntry ? opEntry.dbm : seg.signalDbm;
+    const techVal = aiEstimate ? aiEstimate.tech : opEntry ? opEntry.tech : seg.tech;
+    const srcVal = (opEntry && opEntry.source) || seg.source;
+    const confVal = opEntry && typeof opEntry.confidence === 'number' ? opEntry.confidence : seg.confidence;
+    const nVal = opEntry && typeof opEntry.sampleCount === 'number' ? opEntry.sampleCount : seg.sampleCount;
+
+    const readingText = isEstimated
+      ? `AI Estimated (Not Measured) — ${techVal} · ${SIGNAL_META[q].label}${dbmVal != null ? ` (${dbmVal} dBm)` : ''}`
+      : q === 'insufficient_data'
+        ? 'No verified readings yet'
+        : `${techVal} · ${SIGNAL_META[q].label}${dbmVal != null ? ` (${dbmVal} dBm)` : ''}`;
+    const confText = isEstimated
+      ? 'Demo model hint only · Not a real measurement'
+      : q === 'insufficient_data'
+        ? srcVal
+        : `${srcVal}${nVal != null ? ` · n=${nVal}` : ''} · Conf ${Math.round(confVal * 100)}%`;
+
+    const isActive = idx === activeSegmentIndex;
+    markerFeatures.push({
+      type: 'Feature',
+      properties: {
+        idx,
+        color,
+        radius: isActive ? 9 : isNoSig ? 7.5 : 6,
+        strokeWidth: isActive ? 3 : 2,
+        opacity: isEstimated || isUnknown ? 0.88 : 1,
+        name: seg.name,
+        readingText,
+        confText,
+      },
+      geometry: { type: 'Point', coordinates: [seg.lng, seg.lat] },
+    });
+
+    if (isActive) {
+      activeCircle = {
+        type: 'FeatureCollection',
+        features: [makeApproxCircleGeoJson(seg.lat, seg.lng, isNoSig ? 1200 : 420)],
+      };
+      activeCircle.features[0].properties = {
+        color: isNoSig ? '#D96B52' : isUnknown ? '#7D8B80' : '#3E7B78',
+        fillColor: isNoSig ? '#D96B52' : isUnknown ? '#7D8B80' : '#7A9E7E',
+      };
+    }
+  });
+
+  return {
+    lines: { type: 'FeatureCollection' as const, features: lineFeatures },
+    markers: { type: 'FeatureCollection' as const, features: markerFeatures },
+    activeCircle,
+    bounds: hasBounds ? bounds : null,
+  };
+}
+
 interface RouteCoverageMapProps {
   route: PlannedRoute;
   activeSegmentIndex?: number;
@@ -37,10 +219,10 @@ interface RouteCoverageMapProps {
 }
 
 /**
- * Interactive OpenStreetMap (Leaflet) coverage overlay map.
- * Displays colour-coded predicted/measured route segments, dead-zone markers,
- * and an approximate cell-tower circle (NO GPS!). Includes a clean offline
- * schematic mode if tile servers are unreachable.
+ * Interactive OpenStreetMap coverage overlay map powered by MapLibre GL JS.
+ * Supports true WebGL smooth zoom, free pan, 360-degree rotation, and 3D tilt (pitch)
+ * while keeping route geometry, signal segments, markers, and tooltips aligned.
+ * Includes an automatic Offline Schematic fallback when tiles/WebGL are unavailable.
  */
 export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
   route,
@@ -51,199 +233,381 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
   onSelectSegment,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const mapRef = useRef<maplibregl.Map | null>(null);
+  const popupRef = useRef<maplibregl.Popup | null>(null);
+  const styleReadyRef = useRef(false);
   const lastFittedRouteIdRef = useRef<string | null>(null);
-  const lastBoundsRef = useRef<L.LatLngBounds | null>(null);
+  const lastBoundsRef = useRef<maplibregl.LngLatBounds | null>(null);
   const onSelectSegmentRef = useRef(onSelectSegment);
   onSelectSegmentRef.current = onSelectSegment;
-  const [schematicMode, setSchematicMode] = useState(false);
 
+  const [schematicMode, setSchematicMode] = useState(false);
+  const [bearingDeg, setBearingDeg] = useState(0);
+  const [pitchDeg, setPitchDeg] = useState(0);
+
+  const syncOverlay = useCallback(
+    (map: maplibregl.Map) => {
+      if (!styleReadyRef.current) return;
+      const data = buildOverlayGeoJson(route, activeSegmentIndex, selectedOperator, showAiEstimate);
+      lastBoundsRef.current = data.bounds;
+
+      const linesSrc = map.getSource('route-segments') as maplibregl.GeoJSONSource | undefined;
+      const markersSrc = map.getSource('route-markers') as maplibregl.GeoJSONSource | undefined;
+      const circleSrc = map.getSource('active-cell-area') as maplibregl.GeoJSONSource | undefined;
+
+      linesSrc?.setData(data.lines);
+      markersSrc?.setData(data.markers);
+      circleSrc?.setData(data.activeCircle);
+
+      // Fit bounds + reset orientation ONLY when the user selects a different route.
+      // Manual drag, zoom, rotate, tilt, AI Estimate toggle, or operator filter NEVER snap back.
+      if (data.bounds && lastFittedRouteIdRef.current !== route.id) {
+        map.fitBounds(data.bounds, {
+          padding: 44,
+          bearing: 0,
+          pitch: 0,
+          duration: 450,
+          maxZoom: 15,
+        });
+        lastFittedRouteIdRef.current = route.id;
+      }
+    },
+    [route, activeSegmentIndex, selectedOperator, showAiEstimate],
+  );
+
+  // Initialize MapLibre GL map instance once (when not in schematicMode)
+  useEffect(() => {
+    if (schematicMode || !containerRef.current || mapRef.current) return;
+
+    let map: maplibregl.Map;
+    try {
+      map = new maplibregl.Map({
+        container: containerRef.current,
+        style: OSM_STYLE,
+        center: [route.segments[0]?.lng ?? 77.3, route.segments[0]?.lat ?? 11.18],
+        zoom: 9,
+        maxPitch: 65,
+        dragPan: true,
+        scrollZoom: true,
+        dragRotate: true,
+        pitchWithRotate: true,
+        touchZoomRotate: true,
+        touchPitch: true,
+        doubleClickZoom: true,
+        keyboard: true,
+        cooperativeGestures: false,
+      });
+    } catch {
+      setSchematicMode(true);
+      return;
+    }
+
+    mapRef.current = map;
+    styleReadyRef.current = false;
+    lastFittedRouteIdRef.current = null;
+
+    const popup = new maplibregl.Popup({
+      closeButton: false,
+      closeOnClick: false,
+      offset: 12,
+      maxWidth: '280px',
+    });
+    popupRef.current = popup;
+
+    const updateOrientationState = () => {
+      const b = ((Math.round(map.getBearing()) % 360) + 360) % 360;
+      setBearingDeg(b);
+      setPitchDeg(Math.round(map.getPitch()));
+    };
+    map.on('rotate', updateOrientationState);
+    map.on('pitch', updateOrientationState);
+
+    map.on('load', () => {
+      const initial = buildOverlayGeoJson(route, activeSegmentIndex, selectedOperator, showAiEstimate);
+      lastBoundsRef.current = initial.bounds;
+
+      map.addSource('active-cell-area', { type: 'geojson', data: initial.activeCircle });
+      map.addLayer({
+        id: 'active-cell-fill',
+        type: 'fill',
+        source: 'active-cell-area',
+        paint: {
+          'fill-color': ['coalesce', ['get', 'fillColor'], '#7A9E7E'],
+          'fill-opacity': 0.16,
+        },
+      });
+      map.addLayer({
+        id: 'active-cell-outline',
+        type: 'line',
+        source: 'active-cell-area',
+        paint: {
+          'line-color': ['coalesce', ['get', 'color'], '#3E7B78'],
+          'line-width': 1.5,
+          'line-dasharray': [3, 3],
+        },
+      });
+
+      map.addSource('route-segments', { type: 'geojson', data: initial.lines });
+      map.addLayer({
+        id: 'route-lines-solid',
+        type: 'line',
+        source: 'route-segments',
+        filter: ['==', ['get', 'lineStyle'], 'solid'],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': 6,
+          'line-opacity': 0.92,
+        },
+      });
+      map.addLayer({
+        id: 'route-lines-dashed',
+        type: 'line',
+        source: 'route-segments',
+        filter: ['==', ['get', 'lineStyle'], 'dashed'],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': 5,
+          'line-opacity': 0.78,
+          'line-dasharray': [2.2, 1.8],
+        },
+      });
+      map.addLayer({
+        id: 'route-lines-nosig',
+        type: 'line',
+        source: 'route-segments',
+        filter: ['==', ['get', 'lineStyle'], 'nosig'],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': 7.5,
+          'line-opacity': 0.92,
+          'line-dasharray': [2.4, 2],
+        },
+      });
+      map.addLayer({
+        id: 'route-lines-unknown',
+        type: 'line',
+        source: 'route-segments',
+        filter: ['==', ['get', 'lineStyle'], 'unknown'],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': 5,
+          'line-opacity': 0.78,
+          'line-dasharray': [1, 2],
+        },
+      });
+
+      map.addSource('route-markers', { type: 'geojson', data: initial.markers });
+      map.addLayer({
+        id: 'route-markers-layer',
+        type: 'circle',
+        source: 'route-markers',
+        paint: {
+          'circle-radius': ['get', 'radius'],
+          'circle-color': ['get', 'color'],
+          'circle-opacity': ['get', 'opacity'],
+          'circle-stroke-color': '#FFFFFF',
+          'circle-stroke-width': ['get', 'strokeWidth'],
+          'circle-pitch-alignment': 'viewport',
+        },
+      });
+
+      map.on('mouseenter', 'route-markers-layer', (e: maplibregl.MapLayerMouseEvent) => {
+        map.getCanvas().style.cursor = 'pointer';
+        const feat = e.features?.[0];
+        if (!feat || feat.geometry.type !== 'Point') return;
+        const p = feat.properties || {};
+        popup
+          .setLngLat(feat.geometry.coordinates as [number, number])
+          .setHTML(
+            `<div style="font-family:sans-serif;font-size:12px;line-height:1.35;">
+              <strong>${escapeHtml(String(p.name || ''))}</strong><br/>
+              ${escapeHtml(String(p.readingText || ''))}<br/>
+              <span style="color:#666">${escapeHtml(String(p.confText || ''))}</span>
+            </div>`,
+          )
+          .addTo(map);
+      });
+      map.on('mouseleave', 'route-markers-layer', () => {
+        map.getCanvas().style.cursor = '';
+        popup.remove();
+      });
+      map.on('click', 'route-markers-layer', (e: maplibregl.MapLayerMouseEvent) => {
+        const feat = e.features?.[0];
+        const idx = Number(feat?.properties?.idx);
+        if (Number.isFinite(idx) && onSelectSegmentRef.current) {
+          onSelectSegmentRef.current(idx);
+        }
+      });
+
+      styleReadyRef.current = true;
+      if (initial.bounds) {
+        map.fitBounds(initial.bounds, {
+          padding: 44,
+          bearing: 0,
+          pitch: 0,
+          duration: 0,
+          maxZoom: 15,
+        });
+        lastFittedRouteIdRef.current = route.id;
+      }
+      updateOrientationState();
+    });
+
+    return () => {
+      popup.remove();
+      map.remove();
+      mapRef.current = null;
+      styleReadyRef.current = false;
+      popupRef.current = null;
+    };
+    // Intentionally initialize once per mount / schematic toggle; route updates go through syncOverlay below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [schematicMode]);
+
+  useEffect(() => {
+    if (schematicMode || !mapRef.current) return;
+    syncOverlay(mapRef.current);
+  }, [schematicMode, syncOverlay]);
+
+  const zoomIn = () => mapRef.current?.zoomIn({ duration: 220 });
+  const zoomOut = () => mapRef.current?.zoomOut({ duration: 220 });
+  const rotateLeft = () => {
+    const map = mapRef.current;
+    if (map) map.easeTo({ bearing: map.getBearing() - 45, duration: 280 });
+  };
+  const rotateRight = () => {
+    const map = mapRef.current;
+    if (map) map.easeTo({ bearing: map.getBearing() + 45, duration: 280 });
+  };
+  const toggleTilt = () => {
+    const map = mapRef.current;
+    if (map) map.easeTo({ pitch: map.getPitch() > 20 ? 0 : 50, duration: 320 });
+  };
+  const resetOrientation = () => {
+    const map = mapRef.current;
+    if (map) map.easeTo({ bearing: 0, pitch: 0, duration: 300 });
+  };
   const fitToRoute = () => {
-    if (mapRef.current && lastBoundsRef.current && lastBoundsRef.current.isValid()) {
-      mapRef.current.fitBounds(lastBoundsRef.current, { padding: [36, 36] });
+    const map = mapRef.current;
+    const bounds = lastBoundsRef.current;
+    if (map && bounds) {
+      map.fitBounds(bounds, {
+        padding: 44,
+        // Preserve user's chosen map orientation when fitting!
+        bearing: map.getBearing(),
+        pitch: map.getPitch(),
+        duration: 380,
+        maxZoom: 15,
+      });
     }
   };
 
-  useEffect(() => {
-    if (schematicMode || !containerRef.current) return;
-    if (!mapRef.current) {
-      mapRef.current = L.map(containerRef.current, {
-        dragging: true,
-        touchZoom: true,
-        doubleClickZoom: true,
-        boxZoom: true,
-        keyboard: true,
-        zoomControl: true,
-        scrollWheelZoom: true,
-      });
-      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        attribution: '&copy; OpenStreetMap contributors · NetBridge AI (GPS-Free)',
-        maxZoom: 18,
-      }).addTo(mapRef.current);
-      layerGroupRef.current = L.layerGroup().addTo(mapRef.current);
-      lastFittedRouteIdRef.current = null;
-    }
-
-    const map = mapRef.current;
-    const group = layerGroupRef.current!;
-    group.clearLayers();
-
-    const coords: L.LatLngExpression[] = [];
-    if (route.geometry && route.geometry.length >= 2) {
-      for (const [lat, lng] of route.geometry) {
-        coords.push([lat, lng]);
-      }
-    }
-
-    route.segments.forEach((seg, idx) => {
-      const opEntry = selectedOperator === 'Best' ? null : seg.operatorScores[selectedOperator];
-      const baseQuality = opEntry ? opEntry.quality : seg.quality;
-      const aiEstimate =
-        showAiEstimate && baseQuality === 'insufficient_data'
-          ? getSegmentModelEstimate(seg, selectedOperator)
-          : null;
-      const isEstimated = Boolean(aiEstimate);
-      const q: SignalQuality = aiEstimate ? aiEstimate.quality : baseQuality;
-      const color = SIGNAL_META[q].color;
-      const isNoSig = q === 'no_signal';
-      const isUnknown = q === 'insufficient_data';
-      if (!(route.geometry && route.geometry.length >= 2)) {
-        coords.push([seg.lat, seg.lng]);
-      }
-
-      const lineStyle: L.PolylineOptions = isEstimated
-        ? {
-            color,
-            weight: 5,
-            opacity: 0.72,
-            dashArray: '8 6',
-          }
-        : {
-            color,
-            weight: isNoSig ? 8 : isUnknown ? 5 : 6,
-            opacity: isUnknown ? 0.78 : 0.92,
-            dashArray: isNoSig ? '10 8' : isUnknown ? '4 8' : undefined,
-          };
-
-      if (seg.geometry && seg.geometry.length >= 2) {
-        L.polyline(seg.geometry, lineStyle).addTo(group);
-      } else if (idx < route.segments.length - 1) {
-        const next = route.segments[idx + 1];
-        L.polyline(
-          [
-            [seg.lat, seg.lng],
-            [next.lat, next.lng],
-          ],
-          lineStyle,
-        ).addTo(group);
-      }
-
-      const isActive = idx === activeSegmentIndex;
-      const marker = L.circleMarker([seg.lat, seg.lng], {
-        radius: isActive ? 10 : isNoSig ? 8 : 6,
-        color: '#ffffff',
-        weight: isActive ? 3 : 2,
-        fillColor: color,
-        fillOpacity: isEstimated ? 0.85 : isUnknown ? 0.85 : 1,
-      }).addTo(group);
-
-      const dbmVal = aiEstimate ? aiEstimate.dbm : opEntry ? opEntry.dbm : seg.signalDbm;
-      const techVal = aiEstimate ? aiEstimate.tech : opEntry ? opEntry.tech : seg.tech;
-      const srcVal = (opEntry && opEntry.source) || seg.source;
-      const confVal = opEntry && typeof opEntry.confidence === 'number' ? opEntry.confidence : seg.confidence;
-      const nVal = opEntry && typeof opEntry.sampleCount === 'number' ? opEntry.sampleCount : seg.sampleCount;
-      const readingText = isEstimated
-        ? `AI Estimated (Not Measured) — ${techVal} · ${SIGNAL_META[q].label}${dbmVal != null ? ` (${dbmVal} dBm)` : ''}`
-        : q === 'insufficient_data'
-          ? 'No verified readings yet'
-          : `${techVal} · ${SIGNAL_META[q].label}${dbmVal != null ? ` (${dbmVal} dBm)` : ''}`;
-      const confText = isEstimated
-        ? 'Demo model hint only · Not a real measurement'
-        : q === 'insufficient_data'
-          ? srcVal
-          : `${srcVal}${nVal != null ? ` · n=${nVal}` : ''} · Conf ${Math.round(confVal * 100)}%`;
-
-      marker.bindTooltip(
-        `<div style="font-family:sans-serif;font-size:12px;">
-          <strong>${seg.name}</strong><br/>
-          ${readingText}<br/>
-          <span style="color:#666">${confText}</span>
-        </div>`,
-        { direction: 'top', offset: [0, -6] },
-      );
-
-      marker.on('click', () => {
-        if (onSelectSegmentRef.current) onSelectSegmentRef.current(idx);
-      });
-
-      // Approximate cell-tower radius ring for the active segment (GPS-free visual honesty)
-      if (isActive) {
-        L.circle([seg.lat, seg.lng], {
-          radius: isNoSig ? 1200 : 420,
-          color: isNoSig ? '#D96B52' : isUnknown ? '#7D8B80' : '#3E7B78',
-          fillColor: isNoSig ? '#D96B52' : isUnknown ? '#7D8B80' : '#7A9E7E',
-          fillOpacity: 0.16,
-          weight: 1.5,
-          dashArray: '5 5',
-        }).addTo(group);
-      }
-    });
-
-    if (coords.length > 0) {
-      const bounds = L.latLngBounds(coords);
-      lastBoundsRef.current = bounds;
-      // Only fit bounds when the ROUTE itself changes so user panning/zooming never snaps back!
-      const routeKey = `${route.id}:${coords.length}`;
-      if (lastFittedRouteIdRef.current !== routeKey) {
-        map.fitBounds(bounds, { padding: [36, 36] });
-        lastFittedRouteIdRef.current = routeKey;
-      }
-    }
-
-    return () => {
-      // Keep instance alive across prop updates; cleanup on unmount below
-    };
-  }, [route, activeSegmentIndex, selectedOperator, showAiEstimate, schematicMode]);
-
-  useEffect(() => {
-    return () => {
-      if (mapRef.current) {
-        mapRef.current.remove();
-        mapRef.current = null;
-      }
-    };
-  }, []);
+  const controlBtnCls =
+    'inline-flex h-7 items-center gap-1 rounded-full border border-sage-400/30 bg-white/95 px-2 text-[10px] font-semibold text-ink shadow-sm transition hover:bg-sage-50';
 
   return (
     <div className="relative overflow-hidden rounded-2xl border border-sage-400/25 bg-[#E8F1E7]">
-      {/* Map controls */}
-      <div className="absolute right-3 top-3 z-[400] flex items-center gap-2">
+      {/* Left compact zoom & orientation readout */}
+      {!schematicMode && (
+        <div className="absolute left-3 top-3 z-[400] flex flex-col gap-1.5">
+          <div className="flex flex-col overflow-hidden rounded-full border border-sage-400/30 bg-white/95 shadow-sm">
+            <button
+              type="button"
+              onClick={zoomIn}
+              title="Zoom in"
+              aria-label="Zoom in"
+              className="flex h-7 w-7 items-center justify-center border-b border-sage-400/20 text-ink transition hover:bg-sage-50"
+            >
+              <Plus className="h-3.5 w-3.5 text-teal-muted" />
+            </button>
+            <button
+              type="button"
+              onClick={zoomOut}
+              title="Zoom out"
+              aria-label="Zoom out"
+              className="flex h-7 w-7 items-center justify-center text-ink transition hover:bg-sage-50"
+            >
+              <Minus className="h-3.5 w-3.5 text-teal-muted" />
+            </button>
+          </div>
+          {(bearingDeg !== 0 || pitchDeg !== 0) && (
+            <span className="rounded-full border border-sage-400/25 bg-white/90 px-2 py-0.5 text-center text-[9px] font-bold text-teal-deep shadow-sm">
+              {bearingDeg}°{pitchDeg > 0 ? ` · ${pitchDeg}° 3D` : ''}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Top-right compact rotate / tilt / reset / fit / offline controls */}
+      <div className="absolute right-3 top-3 z-[400] flex max-w-[82%] flex-wrap items-center justify-end gap-1.5">
         {!schematicMode && (
-          <button
-            type="button"
-            onClick={fitToRoute}
-            title="Re-center on full route"
-            className="inline-flex items-center gap-1.5 rounded-full border border-sage-400/30 bg-white/95 px-3 py-1.5 text-[11px] font-semibold text-ink shadow-sm transition hover:bg-sage-50"
-          >
-            <Maximize2 className="h-3.5 w-3.5 text-teal-muted" />
-            Fit Route
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={rotateLeft}
+              title="Rotate left 45°"
+              aria-label="Rotate left"
+              className={controlBtnCls}
+            >
+              <RotateCcw className="h-3 w-3 text-teal-muted" />
+            </button>
+            <button
+              type="button"
+              onClick={rotateRight}
+              title="Rotate right 45°"
+              aria-label="Rotate right"
+              className={controlBtnCls}
+            >
+              <RotateCw className="h-3 w-3 text-teal-muted" />
+            </button>
+            <button
+              type="button"
+              onClick={toggleTilt}
+              title="Toggle 3D tilt view"
+              className={`${controlBtnCls} ${pitchDeg > 20 ? '!border-teal-muted/50 !bg-sage-100 text-teal-deep' : ''}`}
+            >
+              {pitchDeg > 20 ? '2D' : '3D'}
+            </button>
+            <button
+              type="button"
+              onClick={resetOrientation}
+              title="Reset North & flat view"
+              aria-label="Reset orientation"
+              className={controlBtnCls}
+            >
+              <Compass
+                className="h-3 w-3 text-teal-muted transition-transform"
+                style={{ transform: `rotate(${-bearingDeg}deg)` }}
+              />
+              Reset
+            </button>
+            <button
+              type="button"
+              onClick={fitToRoute}
+              title="Re-center on full route"
+              className={controlBtnCls}
+            >
+              <Maximize2 className="h-3 w-3 text-teal-muted" />
+              Fit Route
+            </button>
+          </>
         )}
         <button
           type="button"
           onClick={() => {
-            if (mapRef.current) {
-              mapRef.current.remove();
-              mapRef.current = null;
-            }
             lastFittedRouteIdRef.current = null;
+            setBearingDeg(0);
+            setPitchDeg(0);
             setSchematicMode((v) => !v);
           }}
-          className="inline-flex items-center gap-1.5 rounded-full border border-sage-400/30 bg-white/95 px-3 py-1.5 text-[11px] font-semibold text-ink shadow-sm transition hover:bg-sage-50"
+          className={controlBtnCls}
         >
-          {schematicMode ? <Layers className="h-3.5 w-3.5 text-teal-muted" /> : <WifiOff className="h-3.5 w-3.5 text-teal-muted" />}
-          {schematicMode ? 'OpenStreetMap View' : 'Offline Schematic'}
+          {schematicMode ? <Layers className="h-3 w-3 text-teal-muted" /> : <WifiOff className="h-3 w-3 text-teal-muted" />}
+          {schematicMode ? 'Map View' : 'Offline'}
         </button>
       </div>
 
@@ -322,7 +686,7 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
           </p>
         </div>
       ) : (
-        <div ref={containerRef} style={{ height, width: '100%', cursor: 'grab' }} />
+        <div ref={containerRef} style={{ height, width: '100%' }} />
       )}
 
       {/* Legend strip */}
@@ -341,8 +705,8 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
         ))}
         <span className="ml-auto text-[10px] text-ink-muted">
           {showAiEstimate
-            ? 'Dashed line = AI Estimated (not measured) · Dashed circle = approx. cell area (no GPS)'
-            : 'Dashed circle = approx. cell area (no GPS)'}
+            ? 'Dashed line = AI Estimated · Right-drag or two-finger to rotate/tilt'
+            : 'Right-drag or two-finger to rotate/tilt · Dashed circle = approx. cell area'}
         </span>
       </div>
     </div>

@@ -263,6 +263,104 @@ class TestCsvDriveTestImporter(unittest.TestCase):
         finally:
             db.close()
 
+    def test_root_route_and_csv_downloads(self) -> None:
+        r_root = self.client.get("/")
+        self.assertEqual(r_root.status_code, 200)
+        body = r_root.json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["health"], "/api/health")
+        self.assertEqual(body["docs"], "/docs")
+        self.assertFalse(body["gps_used"])
+        self.assertNotIn("secret", str(body).lower())
+        self.assertNotIn("password", str(body).lower())
+
+        r_tpl = self.client.get("/api/measurements/template.csv")
+        self.assertEqual(r_tpl.status_code, 200)
+        self.assertIn("operator,technology,timestamp,latitude,longitude,signal_dbm", r_tpl.text)
+
+        r_syn = self.client.get("/api/measurements/sample-synthetic.csv")
+        self.assertEqual(r_syn.status_code, 200)
+        self.assertIn("TEST_SYNTHETIC", r_syn.text)
+
+    def test_netmonster_semicolon_and_mcc_mnc_epoch_ms(self) -> None:
+        now_ms = int((datetime.now(timezone.utc) - timedelta(minutes=8)).timestamp() * 1000)
+        csv_text = (
+            "mcc;mnc;rat;time;lat;lon;rsrp\n"
+            f"405;869;NR_NSA;{now_ms};11.3410;77.7172;-80\n"
+            f"404;45;LTE_CA;{now_ms};11.3420;77.7182;-93\n"
+            f"404;43;HSPA+;{now_ms};11.3430;77.7192;-98\n"
+            f"404;72;EDGE;{now_ms};11.3440;77.7202;-91\n"
+            f"404;45;LTE;{now_ms};11.3450;77.7212;2147483647\n"
+        )
+        db = SessionLocal()
+        try:
+            res = import_drive_test_csv(csv_text, db, user_id="usr-csv-tester")
+            self.assertEqual(res["detectedFormat"], "netmonster")
+            self.assertEqual(res["detectedDelimiter"], ";")
+            self.assertEqual(res["importedCount"], 4)
+            self.assertEqual(res["realCount"], 4)
+            self.assertEqual(res["syntheticCount"], 0)
+            self.assertEqual(res["rejectedCount"], 1)
+            self.assertIn("sentinel", res["rejectedRows"][0]["reason"].lower())
+            self.assertEqual(res["operatorsSummary"], {"Jio": 1, "Airtel": 1, "Vi": 1, "BSNL": 1})
+            self.assertEqual(res["techSummary"], {"5G": 1, "4G": 1, "3G": 1, "2G": 1, "None": 0})
+        finally:
+            db.close()
+
+    def test_network_cell_info_lite_format_auto_detect(self) -> None:
+        ts = self._recent_ts(12)
+        csv_text = (
+            "Radio,Operator,Time,Lat,Lon,Signal\n"
+            f"LTE,Airtel,{ts},11.3410,77.7172,-89\n"
+            f"5G NR,Jio,{ts},11.3420,77.7182,-82\n"
+            f"LTE,Vi,{ts},11.3430,77.7192,n/a\n"
+        )
+        db = SessionLocal()
+        try:
+            res = import_drive_test_csv(csv_text, db, user_id="usr-csv-tester")
+            self.assertEqual(res["detectedFormat"], "network_cell_info_lite")
+            self.assertEqual(res["importedCount"], 2)
+            self.assertEqual(res["rejectedCount"], 1)
+        finally:
+            db.close()
+
+    def test_synthetic_sample_csv_strictly_isolated_from_real_measurements(self) -> None:
+        headers = {"Authorization": f"Bearer {self.token}"}
+        sample_csv = self.client.get("/api/measurements/sample-synthetic.csv").text
+        r_imp = self.client.post("/api/measurements/import-csv", json={"csvText": sample_csv}, headers=headers)
+        self.assertEqual(r_imp.status_code, 201)
+        res = r_imp.json()
+        self.assertEqual(res["realCount"], 0)
+        self.assertGreater(res["syntheticCount"], 0)
+        self.assertTrue(res["isDemo"])
+        self.assertEqual(res["sourceType"], "synthetic_sample_csv")
+
+        # Re-upload must deduplicate cleanly
+        r_dup = self.client.post("/api/measurements/import-csv", json={"csvText": sample_csv}, headers=headers)
+        self.assertEqual(r_dup.json()["importedCount"], 0)
+        self.assertEqual(r_dup.json()["duplicateCount"], res["syntheticCount"])
+
+        # Summary must report 0 real rows and >0 isolated synthetic rows
+        summary = self.client.get("/api/measurements/summary", headers=headers).json()
+        self.assertEqual(summary["totalCount"], 0)
+        self.assertEqual(summary["realCount"], 0)
+        self.assertEqual(summary["syntheticCount"], res["syntheticCount"])
+
+        # Route evaluation using real-only query MUST NOT pick up synthetic rows!
+        db = SessionLocal()
+        try:
+            real_rows = (
+                db.query(DriveTestMeasurement)
+                .filter(
+                    DriveTestMeasurement.is_demo.is_(False),
+                    DriveTestMeasurement.source_type == "drive_test_csv",
+                )
+                .all()
+            )
+            self.assertEqual(len(real_rows), 0)
+        finally:
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

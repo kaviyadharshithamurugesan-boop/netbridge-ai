@@ -379,7 +379,7 @@ export const RoutePlannerPage: React.FC = () => {
 
       <HonestyNotice>
         Real road-network directions use OpenRouteService (proxied through the backend with your configured API key)
-        over OpenStreetMap Leaflet tiles. No straight-line or fabricated fallback routes are returned when a lookup
+        over OpenStreetMap tiles (MapLibre GL with 360° rotation &amp; 3D tilt). No straight-line or fabricated fallback routes are returned when a lookup
         fails. Signal coverage estimates along each road section remain clearly labelled as AI Demo Model predictions
         until live carrier datasets are connected.
       </HonestyNotice>

@@ -104,8 +104,13 @@ export interface CsvImportRejectedRow {
 
 export interface CsvImportResult {
   batchId: string;
+  detectedFormat?: string;
+  detectedDelimiter?: string;
+  columnMapping?: Record<string, string>;
   totalRows: number;
   importedCount: number;
+  realCount?: number;
+  syntheticCount?: number;
   duplicateCount: number;
   rejectedCount: number;
   rejectedRows: CsvImportRejectedRow[];
@@ -117,6 +122,8 @@ export interface CsvImportResult {
 
 export interface MeasurementSummary {
   totalCount: number;
+  realCount?: number;
+  syntheticCount?: number;
   operatorsSummary: Record<string, number>;
   techSummary: Record<string, number>;
   oldestMeasuredAt: string | null;
@@ -225,6 +232,8 @@ export const api = {
       body: JSON.stringify({ csvText }),
     }),
   getMeasurementsSummary: () => request<MeasurementSummary>('/measurements/summary'),
+  getCsvTemplateUrl: () => `${API_BASE}/measurements/template.csv`,
+  getSyntheticSampleCsvUrl: () => `${API_BASE}/measurements/sample-synthetic.csv`,
 
   // Community Network Reports
   createCommunityReport: (report: Omit<CommunityReport, 'id' | 'timestamp'> & { user_consented: boolean }) =>

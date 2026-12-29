@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Award, Globe, Loader2, Plus, ShieldCheck, Upload } from 'lucide-react';
+import { Award, Download, Globe, Loader2, Plus, ShieldCheck, Upload } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { api, CsvImportResult, MeasurementSummary } from '../../services/api';
 import { OperatorName, SignalQuality } from '../../types';
@@ -248,16 +248,41 @@ export const CommunityMapPage: React.FC = () => {
               <Upload className="h-5 w-5 text-teal-muted" /> CSV Drive-Test Importer
             </div>
             <p className="mt-1 text-[11px] text-ink-soft">
-              Upload real Android signal logs (max 2 MB, 5,000 rows). Stored separately from demo data for verified
-              Measured classifications.
+              Upload real Android signal logs (max 2 MB, 5,000 rows). Auto-detects <strong>Standard NetBridge</strong>,{' '}
+              <strong>NetMonster</strong> (comma or semicolon), and <strong>Network Cell Info Lite</strong> exports.
             </p>
             <p className="mt-2 rounded-xl bg-sage-50 px-2.5 py-1.5 font-mono text-[10px] text-ink-soft">
               operator,technology,timestamp,latitude,longitude,signal_dbm
             </p>
+            <div className="mt-2.5 flex flex-wrap gap-2">
+              <a
+                href={api.getCsvTemplateUrl()}
+                download="netbridge-drive-test-template.csv"
+                className="inline-flex items-center gap-1 rounded-full border border-sage-400/30 bg-white px-2.5 py-1 text-[10px] font-semibold text-teal-deep transition hover:bg-sage-50"
+              >
+                <Download className="h-3 w-3" />
+                Template CSV
+              </a>
+              <a
+                href={api.getSyntheticSampleCsvUrl()}
+                download="netbridge-TEST-SYNTHETIC-sample.csv"
+                className="inline-flex items-center gap-1 rounded-full border border-amber-400/40 bg-amber-50 px-2.5 py-1 text-[10px] font-semibold text-amber-900 transition hover:bg-amber-100"
+              >
+                <Download className="h-3 w-3" />
+                Sample CSV (TEST / SYNTHETIC)
+              </a>
+            </div>
             {dbSummary && (
-              <p className="mt-2 text-[11px] font-medium text-teal-deep">
-                Verified drive-test rows in DB: <strong>{dbSummary.totalCount}</strong>
-              </p>
+              <div className="mt-2 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] font-medium">
+                <span className="text-teal-deep">
+                  Verified real rows in DB: <strong>{dbSummary.realCount ?? dbSummary.totalCount}</strong>
+                </span>
+                {(dbSummary.syntheticCount ?? 0) > 0 && (
+                  <span className="text-amber-800">
+                    Isolated TEST/SYNTHETIC rows: <strong>{dbSummary.syntheticCount}</strong> (excluded from Measured)
+                  </span>
+                )}
+              </div>
             )}
             <div className="mt-3 space-y-2.5 text-xs">
               <input
@@ -280,13 +305,33 @@ export const CommunityMapPage: React.FC = () => {
               {csvError && <p className="text-[11px] font-semibold text-coral-deep">{csvError}</p>}
               {csvResult && (
                 <div className="space-y-2 rounded-xl border border-sage-300/60 bg-sage-50/90 p-3 text-[11px]">
+                  {csvResult.detectedFormat && (
+                    <p className="text-[10px] font-semibold text-ink-soft">
+                      Detected format:{' '}
+                      <span className="text-teal-deep">{csvResult.detectedFormat.replace(/_/g, ' ')}</span>
+                      {csvResult.detectedDelimiter ? ` (delimiter: "${csvResult.detectedDelimiter}")` : ''}
+                    </p>
+                  )}
                   <div className="flex flex-wrap gap-x-3 gap-y-1 font-semibold text-ink">
-                    <span className="text-teal-deep">Imported: {csvResult.importedCount}</span>
+                    <span className="text-teal-deep">
+                      Real imported: {csvResult.realCount ?? csvResult.importedCount}
+                    </span>
+                    {(csvResult.syntheticCount ?? 0) > 0 && (
+                      <span className="text-amber-800">
+                        TEST/SYNTHETIC (isolated): {csvResult.syntheticCount}
+                      </span>
+                    )}
                     <span>Duplicates skipped: {csvResult.duplicateCount}</span>
                     <span className={csvResult.rejectedCount > 0 ? 'text-coral-deep' : ''}>
                       Rejected: {csvResult.rejectedCount}
                     </span>
                   </div>
+                  {(csvResult.syntheticCount ?? 0) > 0 && (
+                    <p className="text-[10px] text-amber-900">
+                      Sample TEST/SYNTHETIC rows are stored separately (`is_demo=true`) and are NEVER used as real
+                      Measured signal data.
+                    </p>
+                  )}
                   <p className="text-[10px] text-ink-soft">
                     Operators:{' '}
                     {Object.entries(csvResult.operatorsSummary)
