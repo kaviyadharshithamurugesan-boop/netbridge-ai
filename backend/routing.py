@@ -42,6 +42,8 @@ class GeocodedPlace:
     label: str
     lat: float
     lng: float
+    country: str = ""
+    country_code: str = ""
 
 
 def _require_api_key() -> str:
@@ -164,6 +166,55 @@ def parse_lat_lng_text(raw: Optional[str]) -> Optional[Tuple[float, float]]:
     return (round(lat, 6), round(lng, 6))
 
 
+def _looks_like_sri_lanka(lat: float, lng: float) -> bool:
+    return 5.8 <= lat <= 9.9 and 79.5 <= lng <= 82.0
+
+
+def _looks_like_india(lat: float, lng: float) -> bool:
+    return 8.0 <= lat <= 37.5 and 68.0 <= lng <= 97.5 and not _looks_like_sri_lanka(lat, lng)
+
+
+def _place_region_hint(place: GeocodedPlace) -> str:
+    if place.country:
+        return place.country
+    if _looks_like_sri_lanka(place.lat, place.lng):
+        return "Sri Lanka"
+    if _looks_like_india(place.lat, place.lng):
+        return "India"
+    return "another region"
+
+
+def _build_no_route_detail(origin: GeocodedPlace, destination: GeocodedPlace, raw_msg: str) -> str:
+    o_region = _place_region_hint(origin)
+    d_region = _place_region_hint(destination)
+    o_coord = f"{origin.lat:.5f}, {origin.lng:.5f}"
+    d_coord = f"{destination.lat:.5f}, {destination.lng:.5f}"
+    cross_sea = (
+        (o_region.lower() == "india" and d_region.lower() == "sri lanka")
+        or (o_region.lower() == "sri lanka" and d_region.lower() == "india")
+        or (
+            origin.country_code
+            and destination.country_code
+            and origin.country_code != destination.country_code
+        )
+    )
+    if cross_sea:
+        return (
+            f"No drivable road exists between '{origin.label}' ({o_coord}, {o_region}) and "
+            f"'{destination.label}' ({d_coord}, {d_region}) — these points are separated by sea "
+            "or a disconnected road network. Please choose a Destination (B) connected by road."
+        )
+    if "could not find routable point" in raw_msg.lower():
+        return (
+            f"One of the selected points is too far from any drivable road (Start A: '{origin.label}' "
+            f"[{o_coord}], Dest B: '{destination.label}' [{d_coord}]). Move the pin onto a nearby road and try again."
+        )
+    return (
+        f"No drivable road route found between '{origin.label}' ({o_coord}) and "
+        f"'{destination.label}' ({d_coord}). One point may be across water or outside the supported road network."
+    )
+
+
 def _feature_to_suggestion(feat: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     geom = feat.get("geometry") or {}
     coords = geom.get("coordinates") or []
@@ -172,12 +223,21 @@ def _feature_to_suggestion(feat: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     lat, lng = _validate_lat_lng(float(coords[1]), float(coords[0]))
     props = feat.get("properties") or {}
     label = str(props.get("label") or props.get("name") or f"{lat:.5f}, {lng:.5f}")
+    country = str(props.get("country") or "")
+    country_code = str(props.get("country_a") or props.get("country_code") or "").upper()
+    in_india = (
+        country_code in ("IND", "IN")
+        or country.strip().lower() == "india"
+        or (not country and _looks_like_india(lat, lng))
+    )
     return {
         "label": label,
         "name": str(props.get("name") or label.split(",")[0].strip()),
         "locality": str(props.get("locality") or props.get("county") or ""),
         "region": str(props.get("region") or ""),
-        "country": str(props.get("country") or ""),
+        "country": country,
+        "countryCode": country_code,
+        "inIndia": in_india,
         "lat": lat,
         "lng": lng,
     }
@@ -205,7 +265,9 @@ async def autocomplete_places(
                 "name": f"{plat:.5f}, {plng:.5f}",
                 "locality": "Manual coordinate entry",
                 "region": "",
-                "country": "",
+                "country": "India" if _looks_like_india(plat, plng) else ("Sri Lanka" if _looks_like_sri_lanka(plat, plng) else ""),
+                "countryCode": "IND" if _looks_like_india(plat, plng) else ("LKA" if _looks_like_sri_lanka(plat, plng) else ""),
+                "inIndia": _looks_like_india(plat, plng),
                 "lat": plat,
                 "lng": plng,
             }
@@ -244,12 +306,13 @@ async def autocomplete_places(
                 out.append(sug)
         return out
 
-    # Prefer India-restricted autocomplete first, then India search, then global search fallback
+    # Always prioritize India results first; never mix Sri Lanka silently ahead of Indian towns
     results = await _query_pelias("autocomplete", with_india_boundary=True)
     if not results:
         results = await _query_pelias("search", with_india_boundary=True)
     if not results:
-        results = await _query_pelias("search", with_india_boundary=False)
+        global_results = await _query_pelias("search", with_india_boundary=False)
+        results = sorted(global_results, key=lambda item: (0 if item.get("inIndia") else 1))
     return results[:limit]
 
 
@@ -278,7 +341,9 @@ async def reverse_geocode_point(
         return GeocodedPlace(label=fallback_label, lat=vlat, lng=vlng)
     props = feats[0].get("properties") or {}
     label = str(props.get("label") or props.get("name") or fallback_label)
-    return GeocodedPlace(label=label, lat=vlat, lng=vlng)
+    country = str(props.get("country") or "")
+    country_code = str(props.get("country_a") or props.get("country_code") or "").upper()
+    return GeocodedPlace(label=label, lat=vlat, lng=vlng, country=country, country_code=country_code)
 
 
 async def geocode_place(client: httpx.AsyncClient, query: str, api_key: str) -> GeocodedPlace:
@@ -379,6 +444,22 @@ async def fetch_ors_driving_route(
         )
 
     if resp.status_code != 200:
+        err_msg = ""
+        try:
+            err = resp.json().get("error")
+            err_msg = str(err.get("message") or "") if isinstance(err, dict) else str(err or "")
+        except Exception:
+            err_msg = ""
+        if (
+            resp.status_code == 404
+            or "unable to find a route" in err_msg.lower()
+            or "could not find routable point" in err_msg.lower()
+            or "route could not be found" in err_msg.lower()
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail=_build_no_route_detail(origin, destination, err_msg),
+            )
         raise _map_ors_error(resp, "road route calculation")
 
     data = resp.json()
@@ -715,7 +796,13 @@ async def plan_real_road_route(
         if origin_coords is not None:
             olat, olng = _validate_lat_lng(origin_coords[0], origin_coords[1])
             if origin_label and origin_label.strip():
-                origin = GeocodedPlace(label=origin_label.strip(), lat=olat, lng=olng)
+                origin = GeocodedPlace(
+                    label=origin_label.strip(),
+                    lat=olat,
+                    lng=olng,
+                    country="India" if _looks_like_india(olat, olng) else ("Sri Lanka" if _looks_like_sri_lanka(olat, olng) else ""),
+                    country_code="IND" if _looks_like_india(olat, olng) else ("LKA" if _looks_like_sri_lanka(olat, olng) else ""),
+                )
             else:
                 origin = await reverse_geocode_point(client, olat, olng, api_key)
         else:
@@ -724,7 +811,13 @@ async def plan_real_road_route(
         if destination_coords is not None:
             dlat, dlng = _validate_lat_lng(destination_coords[0], destination_coords[1])
             if destination_label and destination_label.strip():
-                destination = GeocodedPlace(label=destination_label.strip(), lat=dlat, lng=dlng)
+                destination = GeocodedPlace(
+                    label=destination_label.strip(),
+                    lat=dlat,
+                    lng=dlng,
+                    country="India" if _looks_like_india(dlat, dlng) else ("Sri Lanka" if _looks_like_sri_lanka(dlat, dlng) else ""),
+                    country_code="IND" if _looks_like_india(dlat, dlng) else ("LKA" if _looks_like_sri_lanka(dlat, dlng) else ""),
+                )
             else:
                 destination = await reverse_geocode_point(client, dlat, dlng, api_key)
         else:
@@ -734,6 +827,14 @@ async def plan_real_road_route(
             raise HTTPException(
                 status_code=400,
                 detail="Start Location and Destination resolved to the exact same point. Please enter two distinct locations.",
+            )
+        # Fail cleanly with a clear cross-sea message instead of wasting a failing ORS request
+        o_reg = _place_region_hint(origin).lower()
+        d_reg = _place_region_hint(destination).lower()
+        if (o_reg == "india" and d_reg == "sri lanka") or (o_reg == "sri lanka" and d_reg == "india"):
+            raise HTTPException(
+                status_code=404,
+                detail=_build_no_route_detail(origin, destination, "separated by sea"),
             )
         feature = await fetch_ors_driving_route(client, origin, destination, api_key)
 

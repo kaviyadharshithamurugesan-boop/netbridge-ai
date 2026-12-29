@@ -90,6 +90,8 @@ export interface PlaceSuggestion {
   locality?: string;
   region?: string;
   country?: string;
+  countryCode?: string;
+  inIndia?: boolean;
   lat: number;
   lng: number;
 }

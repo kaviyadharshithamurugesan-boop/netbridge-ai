@@ -214,26 +214,36 @@ export const RoutePlannerPage: React.FC = () => {
 
   const selectSuggestion = (sug: PlaceSuggestion, target: 'start' | 'end') => {
     const pt: MapPinPoint = { lat: sug.lat, lng: sug.lng, label: sug.label };
+    setPlanError(null);
+    setPlanNotice(null);
     if (target === 'start') {
       setOrigin(sug.label);
       setOriginPin(pt);
       setOLatStr(String(sug.lat));
       setOLngStr(String(sug.lng));
       setShowOriginMenu(false);
-      if (destPin) void calculateRoute(pt, destPin);
     } else {
       setDestination(sug.label);
       setDestPin(pt);
       setDLatStr(String(sug.lat));
       setDLngStr(String(sug.lng));
       setShowDestMenu(false);
-      if (originPin) void calculateRoute(originPin, pt);
+    }
+    if (sug.inIndia === false) {
+      setPlanError(
+        `Warning: '${sug.label}' (${sug.lat.toFixed(5)}, ${sug.lng.toFixed(5)}) is outside India${sug.country ? ` (${sug.country})` : ''}. Verify it is reachable by road before clicking Analyze Route.`,
+      );
+    } else {
+      setPlanNotice(
+        `Selected ${target === 'start' ? 'Start (A)' : 'Destination (B)'}: ${sug.label} (${sug.lat.toFixed(5)}, ${sug.lng.toFixed(5)}). Click Analyze Route to calculate.`,
+      );
     }
   };
 
-  // Map click handler (strictly GPS-free — user manually clicks map)
+  // Map click handler (strictly GPS-free — user manually clicks map, shows address preview before route calc)
   const handleMapPick = async (lat: number, lng: number, target: 'start' | 'end') => {
     setPickMode('none');
+    setPlanError(null);
     const fallbackLabel = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
     const initialPt: MapPinPoint = { lat, lng, label: fallbackLabel };
     if (target === 'start') {
@@ -259,12 +269,13 @@ export const RoutePlannerPage: React.FC = () => {
     if (target === 'start') {
       setOriginPin(finalPt);
       setOrigin(resolvedLabel);
-      if (destPin) await calculateRoute(finalPt, destPin);
     } else {
       setDestPin(finalPt);
       setDestination(resolvedLabel);
-      if (originPin) await calculateRoute(originPin, finalPt);
     }
+    setPlanNotice(
+      `Placed ${target === 'start' ? 'Start (A)' : 'Destination (B)'}: ${resolvedLabel} (${lat.toFixed(5)}, ${lng.toFixed(5)}). Click Analyze Route to calculate the road route.`,
+    );
   };
 
   const handlePlanSubmit = async (e: React.FormEvent) => {
@@ -355,8 +366,10 @@ export const RoutePlannerPage: React.FC = () => {
 
   const alternative = routes.find((r) => r.id !== activeRoute.id && r.riskScore < activeRoute.riskScore) || routes[1];
 
-  const effOriginCoords = activeRoute.originCoords || (originPin ? [originPin.lat, originPin.lng] : null);
-  const effDestCoords = activeRoute.destinationCoords || (destPin ? [destPin.lat, destPin.lng] : null);
+  const effOriginCoords = originPin ? [originPin.lat, originPin.lng] : activeRoute.originCoords || null;
+  const effDestCoords = destPin ? [destPin.lat, destPin.lng] : activeRoute.destinationCoords || null;
+  const effOriginLabel = originPin?.label || activeRoute.origin;
+  const effDestLabel = destPin?.label || activeRoute.destination;
 
   return (
     <div className="space-y-6">
@@ -436,9 +449,16 @@ export const RoutePlannerPage: React.FC = () => {
                       onClick={() => selectSuggestion(s, 'start')}
                       className="flex w-full items-start justify-between gap-2 rounded-xl px-3 py-2 text-left transition hover:bg-sage-50"
                     >
-                      <div>
-                        <p className="text-xs font-semibold text-ink">{s.name}</p>
-                        <p className="text-[10px] text-ink-soft">{s.label}</p>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="text-xs font-semibold text-ink">{s.name}</p>
+                          {s.inIndia === false && (
+                            <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold text-amber-900">
+                              Outside India{s.country ? ` · ${s.country}` : ''}
+                            </span>
+                          )}
+                        </div>
+                        <p className="truncate text-[10px] text-ink-soft">{s.label}</p>
                       </div>
                       <span className="shrink-0 font-mono text-[10px] text-teal-deep">
                         {s.lat.toFixed(4)}, {s.lng.toFixed(4)}
@@ -480,9 +500,16 @@ export const RoutePlannerPage: React.FC = () => {
                       onClick={() => selectSuggestion(s, 'end')}
                       className="flex w-full items-start justify-between gap-2 rounded-xl px-3 py-2 text-left transition hover:bg-sage-50"
                     >
-                      <div>
-                        <p className="text-xs font-semibold text-ink">{s.name}</p>
-                        <p className="text-[10px] text-ink-soft">{s.label}</p>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="text-xs font-semibold text-ink">{s.name}</p>
+                          {s.inIndia === false && (
+                            <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold text-amber-900">
+                              Outside India{s.country ? ` · ${s.country}` : ''}
+                            </span>
+                          )}
+                        </div>
+                        <p className="truncate text-[10px] text-ink-soft">{s.label}</p>
                       </div>
                       <span className="shrink-0 font-mono text-[10px] text-teal-deep">
                         {s.lat.toFixed(4)}, {s.lng.toFixed(4)}
@@ -634,8 +661,19 @@ export const RoutePlannerPage: React.FC = () => {
               <MapPin className="h-4 w-4" />
               {pickMode === 'end' ? 'Clicking Map for Dest (B)…' : 'Pick Destination (B) on Map'}
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (originPin && destPin) void calculateRoute(originPin, destPin);
+              }}
+              disabled={planning || !originPin || !destPin}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-teal-muted px-4 py-2 font-bold text-white transition hover:bg-teal-deep disabled:opacity-50"
+            >
+              {planning ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
+              {planning ? 'Calculating…' : 'Analyze Route'}
+            </button>
             <span className="text-[11px] text-ink-soft">
-              Route recalculates automatically after you place or move either pin.
+              Preview the resolved address &amp; coordinates below, then click Analyze Route.
             </span>
           </div>
         )}
@@ -645,7 +683,7 @@ export const RoutePlannerPage: React.FC = () => {
           <div className="grid gap-2 border-t border-sage-400/15 pt-3 text-[11px] sm:grid-cols-2">
             <div className="flex items-center justify-between gap-2 rounded-xl bg-[#E0F1E5]/70 px-3 py-2">
               <div className="min-w-0">
-                <p className="truncate font-bold text-[#2E6A4E]">A · {activeRoute.origin}</p>
+                <p className="truncate font-bold text-[#2E6A4E]">A · {effOriginLabel}</p>
                 <p className="font-mono text-[10px] text-ink-soft">
                   {effOriginCoords ? `${effOriginCoords[0].toFixed(5)}, ${effOriginCoords[1].toFixed(5)}` : '—'}
                 </p>
@@ -664,7 +702,7 @@ export const RoutePlannerPage: React.FC = () => {
             </div>
             <div className="flex items-center justify-between gap-2 rounded-xl bg-[#FBEAE5]/75 px-3 py-2">
               <div className="min-w-0">
-                <p className="truncate font-bold text-[#B84B34]">B · {activeRoute.destination}</p>
+                <p className="truncate font-bold text-[#B84B34]">B · {effDestLabel}</p>
                 <p className="font-mono text-[10px] text-ink-soft">
                   {effDestCoords ? `${effDestCoords[0].toFixed(5)}, ${effDestCoords[1].toFixed(5)}` : '—'}
                 </p>

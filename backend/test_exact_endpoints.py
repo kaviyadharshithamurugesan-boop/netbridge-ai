@@ -159,6 +159,97 @@ class TestExactEndpoints(unittest.TestCase):
         self.assertEqual(self.client.get("/api/routing/autocomplete?q=Erode").status_code, 401)
         self.assertEqual(self.client.get("/api/routing/reverse?lat=11.34&lng=77.72").status_code, 401)
 
+    def test_cross_sea_erode_to_sri_lanka_returns_clear_404(self) -> None:
+        from fastapi import HTTPException
+
+        m = NetworkCoverageModel()
+        m.train()
+        with self.assertRaises(HTTPException) as ctx:
+            asyncio.run(
+                plan_real_road_route(
+                    "",
+                    "",
+                    m,
+                    origin_coords=(11.339876, 77.706479),
+                    destination_coords=(7.715500, 79.933900),
+                    origin_label="Sampath Nagar, Erode, Tamil Nadu, India",
+                    destination_label="Puttalam District, North Western Province, Sri Lanka",
+                )
+            )
+        self.assertEqual(ctx.exception.status_code, 404)
+        detail = ctx.exception.detail.lower()
+        self.assertIn("sea", detail)
+        self.assertIn("india", detail)
+        self.assertIn("sri lanka", detail)
+        self.assertIn("11.33988, 77.70648", detail)
+        self.assertIn("7.71550, 79.93390", detail)
+
+    def test_autocomplete_marks_outside_india_and_orders_india_first(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.params.get("boundary.country") == "IND":
+                return httpx.Response(200, json={"features": []})
+            return httpx.Response(
+                200,
+                json={
+                    "features": [
+                        {
+                            "geometry": {"coordinates": [79.9339, 7.7155]},
+                            "properties": {"name": "Puttalam", "country": "Sri Lanka", "country_a": "LKA", "label": "Puttalam, Sri Lanka"},
+                        },
+                        {
+                            "geometry": {"coordinates": [77.7172, 11.3410]},
+                            "properties": {"name": "Erode", "country": "India", "country_a": "IND", "label": "Erode, TN, India"},
+                        },
+                    ]
+                },
+            )
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+                return await autocomplete_places(c, "TestTown", "test-key", size=5)
+
+        res = asyncio.run(run())
+        self.assertEqual(res[0]["name"], "Erode")
+        self.assertTrue(res[0]["inIndia"])
+        self.assertEqual(res[1]["name"], "Puttalam")
+        self.assertFalse(res[1]["inIndia"])
+
+    def test_valid_tamil_nadu_routes_preserve_lat_lng_order(self) -> None:
+        tn_cases = [
+            ("Erode → Coimbatore", (11.3410, 77.7172), (11.0168, 76.9558), 100300.0, 4680.0),
+            ("Erode → Salem", (11.3410, 77.7172), (11.6643, 78.1460), 65400.0, 3900.0),
+            ("Coimbatore → Ooty", (11.0168, 76.9558), (11.4102, 76.6950), 86000.0, 6420.0),
+        ]
+        m = NetworkCoverageModel()
+        m.train()
+        for label, (olat, olng), (dlat, dlng), dist_m, dur_s in tn_cases:
+            fake_feature = {
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [
+                        [olng, olat, 200.0],
+                        [(olng + dlng) / 2, (olat + dlat) / 2, 420.0],
+                        [dlng, dlat, 550.0],
+                    ],
+                },
+                "properties": {"summary": {"distance": dist_m, "duration": dur_s}},
+            }
+            with patch("routing.fetch_ors_driving_route", new=AsyncMock(return_value=fake_feature)):
+                rt = asyncio.run(
+                    plan_real_road_route(
+                        "",
+                        "",
+                        m,
+                        origin_coords=(olat, olng),
+                        destination_coords=(dlat, dlng),
+                        origin_label=label.split("→")[0].strip() + ", Tamil Nadu, India",
+                        destination_label=label.split("→")[1].strip() + ", Tamil Nadu, India",
+                    )
+                )
+            self.assertEqual(rt["originCoords"], [round(olat, 6), round(olng, 6)])
+            self.assertEqual(rt["destinationCoords"], [round(dlat, 6), round(dlng, 6)])
+            self.assertAlmostEqual(rt["distanceKm"], round(dist_m / 1000.0, 1), places=1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
