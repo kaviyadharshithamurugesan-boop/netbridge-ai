@@ -59,7 +59,9 @@ export const RoutePlannerPage: React.FC = () => {
       addRoute(planned);
       setActiveRouteId(planned.id);
       setPlanNotice(
-        `Calculated road route via OpenRouteService: ${planned.origin} → ${planned.destination} (${planned.distanceKm} km, ~${planned.etaMinutes} min). Coverage quality along each road section uses the AI Demo Model.`,
+        planned.hasInsufficientData
+          ? `Calculated road route via OpenRouteService: ${planned.origin} → ${planned.destination} (${planned.distanceKm} km, ~${planned.etaMinutes} min). ${planned.insufficientSegmentCount ?? 0} of ${planned.segments.length} road section(s) have Insufficient Data (no verified real measurements within 2.5 km / 180 days).`
+          : `Calculated road route via OpenRouteService: ${planned.origin} → ${planned.destination} (${planned.distanceKm} km, ~${planned.etaMinutes} min). All ${planned.segments.length} section(s) matched verified community measurements.`,
       );
     } catch (err: unknown) {
       setPlanError(parseRoutingError(err));
@@ -253,7 +255,26 @@ export const RoutePlannerPage: React.FC = () => {
         </div>
         <div className="space-y-3">
           {activeRoute.segments.map((seg, idx) => {
-            const eff = opFilter === 'Best' ? { quality: seg.quality, dbm: seg.signalDbm, tech: seg.tech } : seg.operatorScores[opFilter];
+            const opEntry = opFilter === 'Best' ? null : seg.operatorScores[opFilter];
+            const eff = opEntry
+              ? {
+                  quality: opEntry.quality,
+                  dbm: opEntry.dbm,
+                  tech: opEntry.tech,
+                  source: opEntry.source || seg.source,
+                  confidence: typeof opEntry.confidence === 'number' ? opEntry.confidence : seg.confidence,
+                  sampleCount: typeof opEntry.sampleCount === 'number' ? opEntry.sampleCount : seg.sampleCount,
+                  modelHint: opEntry.modelEstimate || null,
+                }
+              : {
+                  quality: seg.quality,
+                  dbm: seg.signalDbm,
+                  tech: seg.tech,
+                  source: seg.source,
+                  confidence: seg.confidence,
+                  sampleCount: seg.sampleCount,
+                  modelHint: null,
+                };
             return (
               <div
                 key={seg.id}
@@ -274,13 +295,26 @@ export const RoutePlannerPage: React.FC = () => {
                       {seg.name} <span className="font-normal text-ink-muted">({seg.startKm}–{seg.endKm} km)</span>
                     </p>
                     <p className="text-[11px] text-ink-soft">
-                      {seg.elevationM} m elev · {seg.source} · Confidence {Math.round(seg.confidence * 100)}%
+                      {seg.elevationM} m elev · {eff.source}
+                      {typeof eff.sampleCount === 'number' ? ` (n=${eff.sampleCount})` : ''} ·{' '}
+                      {eff.quality === 'insufficient_data'
+                        ? 'No verified reading'
+                        : `Confidence ${Math.round(eff.confidence * 100)}%`}
                     </p>
+                    {eff.quality === 'insufficient_data' && eff.modelHint && (
+                      <p className="text-[10px] text-ink-muted">
+                        Demo model hint only (not measured): {eff.modelHint.tech} ·{' '}
+                        {SIGNAL_META[eff.modelHint.quality]?.label || eff.modelHint.quality}
+                        {eff.modelHint.dbm != null ? ` (${eff.modelHint.dbm} dBm)` : ''}
+                      </p>
+                    )}
                   </div>
                 </div>
                 <div className="flex items-center gap-2.5">
                   <span className="rounded-lg bg-sage-50 px-2.5 py-1 text-xs font-bold text-teal-deep">
-                    {eff.tech} · {eff.dbm} dBm
+                    {eff.quality === 'insufficient_data'
+                      ? 'No reading'
+                      : `${eff.tech}${eff.dbm != null ? ` · ${eff.dbm} dBm` : ''}`}
                   </span>
                   <SignalBadge quality={eff.quality} />
                 </div>

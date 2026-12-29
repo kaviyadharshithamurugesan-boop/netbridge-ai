@@ -1,4 +1,4 @@
-export type SignalQuality = 'excellent' | 'moderate' | 'weak' | 'no_signal';
+export type SignalQuality = 'excellent' | 'moderate' | 'weak' | 'no_signal' | 'insufficient_data';
 export type OperatorName = 'Jio' | 'Airtel' | 'Vi' | 'BSNL';
 export type ReachabilityStatus =
   | 'Online and Reachable'
@@ -29,26 +29,57 @@ export interface TrustedContact {
   lastAck?: string;
 }
 
+export interface TechSignalSummary {
+  quality: SignalQuality;
+  dbm: number | null;
+  sampleCount: number;
+  lastMeasuredAt?: string | null;
+}
+
+export interface OperatorScoreDetail {
+  quality: SignalQuality;
+  dbm: number | null;
+  tech: string;
+  sampleCount?: number;
+  source?: string;
+  confidence?: number;
+  lastMeasuredAt?: string | null;
+  byTech?: Record<string, TechSignalSummary>;
+  modelEstimate?: {
+    quality: SignalQuality;
+    dbm: number | null;
+    tech: string;
+    deadZoneProbability?: number;
+    source: string;
+    isDemoModel: boolean;
+  } | null;
+}
+
 export interface RouteSegment {
   id: string;
   name: string;
   startKm: number;
   endKm: number;
   quality: SignalQuality;
-  tech: '5G' | '4G' | '3G' | '2G' | 'None';
-  signalDbm: number;
+  tech: '5G' | '4G' | '3G' | '2G' | 'None' | 'Unknown';
+  signalDbm: number | null;
   confidence: number;
+  sampleCount?: number;
+  measuredOperators?: OperatorName[];
   source:
     | 'Measured (Demo)'
     | 'Predicted (AI Demo Model)'
     | 'Community Report (Demo)'
     | 'Predicted (Terrain + AI Demo Model)'
+    | 'Verified Measured (Community)'
+    | 'Sparse Measured (Community)'
+    | 'Insufficient Data'
     | 'Tower + Terrain Estimate'
     | string;
   lat: number;
   lng: number;
   elevationM: number;
-  operatorScores: Record<OperatorName, { quality: SignalQuality; dbm: number; tech: string }>;
+  operatorScores: Record<OperatorName, OperatorScoreDetail>;
   geometry?: [number, number][]; // Exact [lat, lng] road-network polyline slice for this segment
   note?: string;
 }
@@ -63,7 +94,11 @@ export interface PlannedRoute {
   riskScore: number; // 0-100 (higher = riskier)
   safetyScore: number; // 0-100 (higher = safer)
   deadZoneCount: number;
-  recommendedOperator: OperatorName;
+  recommendedOperator: OperatorName | 'Insufficient Data' | string;
+  measuredSegmentCount?: number;
+  insufficientSegmentCount?: number;
+  hasInsufficientData?: boolean;
+  thresholdPolicy?: string;
   isAlternative?: boolean;
   terrain: string;
   saved: boolean;
@@ -137,7 +172,7 @@ export interface CommunityReport {
   packetLossPct: number | null;
   areaLabel: string;
   timestamp: string;
-  dataQuality: 'Verified Field (Demo)' | 'Community Submitted' | 'Low Confidence';
+  dataQuality: 'Verified Field (Demo)' | 'Community Submitted' | 'User Self-Report' | 'Low Confidence';
   approxLat: number;
   approxLng: number;
 }

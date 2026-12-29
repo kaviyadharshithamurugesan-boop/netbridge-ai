@@ -55,6 +55,14 @@ export const SIGNAL_META: Record<
     border: '#E6AFA1',
     barCount: 0,
   },
+  insufficient_data: {
+    label: 'Insufficient Data',
+    moodLabel: 'No Readings Yet',
+    color: '#7D8B80',
+    bg: '#F1F3F1',
+    border: '#CBD2CC',
+    barCount: 0,
+  },
 };
 
 export const INITIAL_ROUTES: PlannedRoute[] = [

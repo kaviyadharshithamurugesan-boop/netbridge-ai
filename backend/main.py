@@ -65,6 +65,7 @@ from database import (
 from migrations import run_migrations
 from ml.pipeline import NetworkCoverageModel, SegmentFeatures
 from routing import plan_real_road_route
+from signal_policy import classify_signal_dbm, is_dbm_valid, normalize_tech
 from security import (
     create_access_token,
     decode_access_token,
@@ -1089,9 +1090,12 @@ async def plan_route_endpoint(
     comm_reports = [
         {
             "operator": r.operator,
+            "technology": r.technology,
+            "quality": r.quality,
             "signal_dbm": r.signal_dbm,
             "approx_lat": r.approx_lat,
             "approx_lng": r.approx_lng,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
             "is_demo": bool(r.is_demo),
         }
         for r in rows
@@ -1628,20 +1632,34 @@ def submit_community_report(req: CommunityReportCreate, authorization: Optional[
     _resolve_user(db, None, authorization)
     if not req.user_consented:
         raise HTTPException(status_code=403, detail="Explicit user consent is required before collecting measurements.")
+    norm_tech = normalize_tech(req.technology)
+    if req.signal_dbm is not None and not is_dbm_valid(req.signal_dbm, norm_tech):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid signal_dbm ({req.signal_dbm}) for technology '{norm_tech}'.",
+        )
+    derived_quality = (
+        "no_signal"
+        if norm_tech == "None" or req.quality == "no_signal"
+        else classify_signal_dbm(req.signal_dbm, norm_tech)
+        if req.signal_dbm is not None
+        else req.quality
+    )
     report = CommunityMeasurement(
         id=f"cm-{uuid.uuid4().hex[:10]}",
         contributor_alias=req.contributor_alias[:64],
         operator=req.operator,
-        technology=req.technology,
+        technology=norm_tech,
         signal_dbm=req.signal_dbm,
-        quality=req.quality,
+        quality=derived_quality,
+        # Do NOT fabricate throughput, latency, or packet loss when omitted by caller
         throughput_mbps=req.throughput_mbps,
         latency_ms=req.latency_ms,
         packet_loss_pct=req.packet_loss_pct,
         area_label=req.area_label.strip(),
         approx_lat=round(req.approx_lat, 2),
         approx_lng=round(req.approx_lng, 2),
-        data_quality=req.data_quality,
+        data_quality=req.data_quality or "User Self-Report",
         data_source="consented_user_report",
         is_demo=False,
     )

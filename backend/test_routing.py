@@ -251,18 +251,25 @@ def run_routing_tests() -> dict:
     )
     rec("segment_polylines_are_contiguous", contiguous)
     rec(
-        "coverage_honestly_labelled_terrain_demo_model",
-        all(s["source"] == "Predicted (Terrain + AI Demo Model)" for s in route["segments"]),
+        "no_real_data_honestly_insufficient_data",
+        all(s["source"] == "Insufficient Data" and s["quality"] == "insufficient_data" and s["signalDbm"] is None and s["confidence"] == 0.0 for s in route["segments"])
+        and route["hasInsufficientData"] is True
+        and route["recommendedOperator"] == "Insufficient Data",
         str(route["segments"][0]["source"]),
     )
 
-    # 2c. Verify real non-demo community field measurements blend cleanly and tag source honestly
+    # 2c. Verify real non-demo community field measurements stay isolated per operator & per tech
+    from datetime import datetime, timezone
+    fresh_iso = datetime.now(timezone.utc).isoformat()
     comm_sample = [
         {
             "operator": "Airtel",
+            "technology": "4G",
+            "quality": "no_signal",
             "signal_dbm": -118,
             "approx_lat": route["segments"][2]["lat"],
             "approx_lng": route["segments"][2]["lng"],
+            "created_at": fresh_iso,
             "is_demo": False,
         }
     ]
@@ -277,11 +284,14 @@ def run_routing_tests() -> dict:
     )
     blended_seg = route_blended["segments"][2]
     rec(
-        "community_measurement_blending_works",
-        blended_seg["source"] == "Measured (Community, n=1)"
+        "community_measurement_per_operator_honest",
+        blended_seg["source"] == "Sparse Measured (Community)"
         and blended_seg["operatorScores"]["Airtel"]["dbm"] == -118
-        and blended_seg["operatorScores"]["Airtel"]["quality"] == "no_signal",
-        f"source={blended_seg['source']}, airtel={blended_seg['operatorScores']['Airtel']}",
+        and blended_seg["operatorScores"]["Airtel"]["quality"] == "no_signal"
+        and blended_seg["operatorScores"]["Jio"]["quality"] == "insufficient_data"
+        and blended_seg["operatorScores"]["Vi"]["quality"] == "insufficient_data"
+        and blended_seg["operatorScores"]["BSNL"]["quality"] == "insufficient_data",
+        f"source={blended_seg['source']}, airtel={blended_seg['operatorScores']['Airtel']['quality']}, jio={blended_seg['operatorScores']['Jio']['quality']}",
     )
 
     # 3. Error cases (never return fabricated routes!)
@@ -360,6 +370,48 @@ def run_routing_tests() -> dict:
             and saved.get("geometry") == route["geometry"]
             and len(saved["segments"][0].get("geometry", [])) >= 2,
         )
+        # Verify POST /api/community/reports rejects invalid dBm and never fabricates throughput/latency
+        r_bad_dbm = client.post(
+            "/api/community/reports",
+            json={
+                "operator": "Airtel",
+                "technology": "4G",
+                "signal_dbm": -10,
+                "quality": "excellent",
+                "area_label": "Bad Test",
+                "approx_lat": 11.34,
+                "approx_lng": 77.72,
+                "user_consented": True,
+            },
+            headers=hdr,
+        )
+        rec("community_rejects_out_of_range_dbm_400", r_bad_dbm.status_code == 400, f"status={r_bad_dbm.status_code}")
+
+        r_real_rep = client.post(
+            "/api/community/reports",
+            json={
+                "operator": "Jio",
+                "technology": "5G",
+                "signal_dbm": -88,
+                "quality": "excellent",  # backend must re-classify -88 dBm 5G as 'moderate'
+                "area_label": "Erode Junction",
+                "approx_lat": 11.34,
+                "approx_lng": 77.72,
+                "user_consented": True,
+            },
+            headers=hdr,
+        )
+        rep_json = r_real_rep.json()
+        rec(
+            "community_no_fabricated_metrics_and_unified_class",
+            r_real_rep.status_code == 201
+            and rep_json["quality"] == "moderate"
+            and rep_json["throughputMbps"] is None
+            and rep_json["latencyMs"] is None
+            and rep_json["packetLossPct"] is None,
+            str(rep_json),
+        )
+
         # Verify legacy seeded demo routes still serialize cleanly
         import database
         db = database.SessionLocal()
