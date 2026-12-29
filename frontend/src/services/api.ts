@@ -128,6 +128,13 @@ export const api = {
     request<TrustedContact>(`/contacts/${id}`, { method: 'PUT', body: JSON.stringify(patch) }),
   deleteContact: (id: string) => request<{ deleted: boolean }>(`/contacts/${id}`, { method: 'DELETE' }),
 
+  // Road-Network Routing (OpenRouteService via FastAPI backend)
+  planRoute: (origin: string, destination: string) =>
+    request<PlannedRoute>('/routing/plan', {
+      method: 'POST',
+      body: JSON.stringify({ origin, destination }),
+    }),
+
   // Saved Routes
   createRoute: (route: PlannedRoute) =>
     request<PlannedRoute>('/routes', { method: 'POST', body: JSON.stringify(route) }),

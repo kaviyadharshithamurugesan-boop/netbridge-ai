@@ -38,11 +38,18 @@ export interface RouteSegment {
   tech: '5G' | '4G' | '3G' | '2G' | 'None';
   signalDbm: number;
   confidence: number;
-  source: 'Measured (Demo)' | 'Predicted (AI Demo Model)' | 'Community Report (Demo)';
+  source:
+    | 'Measured (Demo)'
+    | 'Predicted (AI Demo Model)'
+    | 'Community Report (Demo)'
+    | 'Predicted (Terrain + AI Demo Model)'
+    | 'Tower + Terrain Estimate'
+    | string;
   lat: number;
   lng: number;
   elevationM: number;
   operatorScores: Record<OperatorName, { quality: SignalQuality; dbm: number; tech: string }>;
+  geometry?: [number, number][]; // Exact [lat, lng] road-network polyline slice for this segment
   note?: string;
 }
 
@@ -61,6 +68,8 @@ export interface PlannedRoute {
   terrain: string;
   saved: boolean;
   lastTravelled?: string;
+  routingProvider?: string;
+  geometry?: [number, number][]; // Full [lat, lng] road-network polyline from routing API
   segments: RouteSegment[];
 }
 

@@ -40,3 +40,14 @@ DEMO_USER_EMAIL: str = os.getenv("DEMO_USER_EMAIL", "kaviya.explorer@netbridge.d
 DEMO_USER_PASSWORD: str = os.getenv("DEMO_USER_PASSWORD", "NetBridge@Demo2026")
 SUPABASE_URL: str = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_JWT_AUDIENCE: str = os.getenv("SUPABASE_JWT_AUDIENCE", "authenticated").strip()
+
+# OpenRouteService / HeiGIT (free API key — backend-only, NEVER expose in frontend VITE_* vars!)
+OPENROUTESERVICE_API_KEY: str = os.getenv("OPENROUTESERVICE_API_KEY", "").strip()
+OPENROUTESERVICE_BASE_URL: str = os.getenv(
+    "OPENROUTESERVICE_BASE_URL", "https://api.heigit.org/openrouteservice"
+).strip().rstrip("/")
+OPENROUTESERVICE_GEOCODE_BASE_URL: str = os.getenv(
+    "OPENROUTESERVICE_GEOCODE_BASE_URL", "https://api.heigit.org/pelias/v1"
+).strip().rstrip("/")
+# Optional: free OpenCelliD key for real nearest cell-tower distances per operator (backend-only)
+OPENCELLID_API_KEY: str = os.getenv("OPENCELLID_API_KEY", "").strip()

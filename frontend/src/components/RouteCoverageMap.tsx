@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
-import { Layers, WifiOff } from 'lucide-react';
+import { Layers, Maximize2, WifiOff } from 'lucide-react';
 import { SIGNAL_META } from '../data/mockData';
 import { OperatorName, PlannedRoute } from '../types';
 
@@ -28,20 +28,36 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const lastFittedRouteIdRef = useRef<string | null>(null);
+  const lastBoundsRef = useRef<L.LatLngBounds | null>(null);
+  const onSelectSegmentRef = useRef(onSelectSegment);
+  onSelectSegmentRef.current = onSelectSegment;
   const [schematicMode, setSchematicMode] = useState(false);
+
+  const fitToRoute = () => {
+    if (mapRef.current && lastBoundsRef.current && lastBoundsRef.current.isValid()) {
+      mapRef.current.fitBounds(lastBoundsRef.current, { padding: [36, 36] });
+    }
+  };
 
   useEffect(() => {
     if (schematicMode || !containerRef.current) return;
     if (!mapRef.current) {
       mapRef.current = L.map(containerRef.current, {
+        dragging: true,
+        touchZoom: true,
+        doubleClickZoom: true,
+        boxZoom: true,
+        keyboard: true,
         zoomControl: true,
-        scrollWheelZoom: false,
+        scrollWheelZoom: true,
       });
       L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        attribution: '&copy; OpenStreetMap contributors · NetBridge AI (GPS-Free Demo)',
-        maxZoom: 16,
+        attribution: '&copy; OpenStreetMap contributors · NetBridge AI (GPS-Free)',
+        maxZoom: 18,
       }).addTo(mapRef.current);
       layerGroupRef.current = L.layerGroup().addTo(mapRef.current);
+      lastFittedRouteIdRef.current = null;
     }
 
     const map = mapRef.current;
@@ -49,13 +65,28 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
     group.clearLayers();
 
     const coords: L.LatLngExpression[] = [];
+    if (route.geometry && route.geometry.length >= 2) {
+      for (const [lat, lng] of route.geometry) {
+        coords.push([lat, lng]);
+      }
+    }
+
     route.segments.forEach((seg, idx) => {
       const q =
         selectedOperator === 'Best' ? seg.quality : seg.operatorScores[selectedOperator].quality;
       const color = SIGNAL_META[q].color;
-      coords.push([seg.lat, seg.lng]);
+      if (!(route.geometry && route.geometry.length >= 2)) {
+        coords.push([seg.lat, seg.lng]);
+      }
 
-      if (idx < route.segments.length - 1) {
+      if (seg.geometry && seg.geometry.length >= 2) {
+        L.polyline(seg.geometry, {
+          color,
+          weight: q === 'no_signal' ? 8 : 6,
+          opacity: 0.92,
+          dashArray: q === 'no_signal' ? '10 8' : undefined,
+        }).addTo(group);
+      } else if (idx < route.segments.length - 1) {
         const next = route.segments[idx + 1];
         L.polyline(
           [
@@ -91,9 +122,9 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
         { direction: 'top', offset: [0, -6] },
       );
 
-      if (onSelectSegment) {
-        marker.on('click', () => onSelectSegment(idx));
-      }
+      marker.on('click', () => {
+        if (onSelectSegmentRef.current) onSelectSegmentRef.current(idx);
+      });
 
       // Approximate cell-tower radius ring for the active segment (GPS-free visual honesty)
       if (isActive) {
@@ -109,13 +140,20 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
     });
 
     if (coords.length > 0) {
-      map.fitBounds(L.latLngBounds(coords), { padding: [36, 36] });
+      const bounds = L.latLngBounds(coords);
+      lastBoundsRef.current = bounds;
+      // Only fit bounds when the ROUTE itself changes so user panning/zooming never snaps back!
+      const routeKey = `${route.id}:${coords.length}`;
+      if (lastFittedRouteIdRef.current !== routeKey) {
+        map.fitBounds(bounds, { padding: [36, 36] });
+        lastFittedRouteIdRef.current = routeKey;
+      }
     }
 
     return () => {
       // Keep instance alive across prop updates; cleanup on unmount below
     };
-  }, [route, activeSegmentIndex, selectedOperator, schematicMode, onSelectSegment]);
+  }, [route, activeSegmentIndex, selectedOperator, schematicMode]);
 
   useEffect(() => {
     return () => {
@@ -128,21 +166,35 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
 
   return (
     <div className="relative overflow-hidden rounded-2xl border border-sage-400/25 bg-[#E8F1E7]">
-      {/* Mode toggle */}
-      <button
-        type="button"
-        onClick={() => {
-          if (mapRef.current) {
-            mapRef.current.remove();
-            mapRef.current = null;
-          }
-          setSchematicMode((v) => !v);
-        }}
-        className="absolute right-3 top-3 z-[400] inline-flex items-center gap-1.5 rounded-full border border-sage-400/30 bg-white/95 px-3 py-1.5 text-[11px] font-semibold text-ink shadow-sm transition hover:bg-sage-50"
-      >
-        {schematicMode ? <Layers className="h-3.5 w-3.5 text-teal-muted" /> : <WifiOff className="h-3.5 w-3.5 text-teal-muted" />}
-        {schematicMode ? 'OpenStreetMap View' : 'Offline Schematic'}
-      </button>
+      {/* Map controls */}
+      <div className="absolute right-3 top-3 z-[400] flex items-center gap-2">
+        {!schematicMode && (
+          <button
+            type="button"
+            onClick={fitToRoute}
+            title="Re-center on full route"
+            className="inline-flex items-center gap-1.5 rounded-full border border-sage-400/30 bg-white/95 px-3 py-1.5 text-[11px] font-semibold text-ink shadow-sm transition hover:bg-sage-50"
+          >
+            <Maximize2 className="h-3.5 w-3.5 text-teal-muted" />
+            Fit Route
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => {
+            if (mapRef.current) {
+              mapRef.current.remove();
+              mapRef.current = null;
+            }
+            lastFittedRouteIdRef.current = null;
+            setSchematicMode((v) => !v);
+          }}
+          className="inline-flex items-center gap-1.5 rounded-full border border-sage-400/30 bg-white/95 px-3 py-1.5 text-[11px] font-semibold text-ink shadow-sm transition hover:bg-sage-50"
+        >
+          {schematicMode ? <Layers className="h-3.5 w-3.5 text-teal-muted" /> : <WifiOff className="h-3.5 w-3.5 text-teal-muted" />}
+          {schematicMode ? 'OpenStreetMap View' : 'Offline Schematic'}
+        </button>
+      </div>
 
       {schematicMode ? (
         <div style={{ height }} className="flex flex-col justify-center bg-gradient-to-br from-[#EAF3EA] via-[#F5F2E6] to-[#DCECE0] p-6">
@@ -214,7 +266,7 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
           </p>
         </div>
       ) : (
-        <div ref={containerRef} style={{ height, width: '100%' }} />
+        <div ref={containerRef} style={{ height, width: '100%', cursor: 'grab' }} />
       )}
 
       {/* Legend strip */}
