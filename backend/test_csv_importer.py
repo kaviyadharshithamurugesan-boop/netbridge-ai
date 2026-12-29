@@ -271,8 +271,18 @@ class TestCsvDriveTestImporter(unittest.TestCase):
         self.assertEqual(body["health"], "/api/health")
         self.assertEqual(body["docs"], "/docs")
         self.assertFalse(body["gps_used"])
+        self.assertTrue(body["gps_supported"])
+        self.assertEqual(body["gps_mode"], "opt_in_browser_geolocation")
         self.assertNotIn("secret", str(body).lower())
         self.assertNotIn("password", str(body).lower())
+
+        r_health = self.client.get("/api/health")
+        self.assertEqual(r_health.status_code, 200)
+        hb = r_health.json()
+        self.assertFalse(hb["gps_used"])
+        self.assertTrue(hb["gps_supported"])
+        self.assertEqual(hb["gps_mode"], "opt_in_browser_geolocation")
+        self.assertEqual(hb["gps_permission_policy"], "user_initiated_start_journey_only")
 
         r_tpl = self.client.get("/api/measurements/template.csv")
         self.assertEqual(r_tpl.status_code, 200)

@@ -215,6 +215,13 @@ export interface MapPinPoint {
   label?: string;
 }
 
+export interface LiveLocationPin {
+  lat: number;
+  lng: number;
+  accuracyMeters?: number | null;
+  headingDeg?: number | null;
+}
+
 interface RouteCoverageMapProps {
   route: PlannedRoute;
   activeSegmentIndex?: number;
@@ -222,10 +229,32 @@ interface RouteCoverageMapProps {
   showAiEstimate?: boolean;
   startPin?: MapPinPoint | null;
   endPin?: MapPinPoint | null;
+  liveLocationPin?: LiveLocationPin | null;
   pickMode?: 'none' | 'start' | 'end';
   height?: string;
   onSelectSegment?: (idx: number) => void;
   onMapPick?: (lat: number, lng: number, target: 'start' | 'end') => void;
+}
+
+function makeLiveGpsElement(): HTMLDivElement {
+  const outer = document.createElement('div');
+  outer.title = 'Your Live GPS Location';
+  outer.style.width = '22px';
+  outer.style.height = '22px';
+  outer.style.borderRadius = '9999px';
+  outer.style.background = 'rgba(37, 99, 235, 0.22)';
+  outer.style.display = 'flex';
+  outer.style.alignItems = 'center';
+  outer.style.justifyContent = 'center';
+  const dot = document.createElement('div');
+  dot.style.width = '12px';
+  dot.style.height = '12px';
+  dot.style.borderRadius = '9999px';
+  dot.style.background = '#2563EB';
+  dot.style.border = '2.5px solid #FFFFFF';
+  dot.style.boxShadow = '0 2px 8px rgba(37, 99, 235, 0.55)';
+  outer.appendChild(dot);
+  return outer;
 }
 
 function makePinElement(letter: 'A' | 'B', bg: string, title?: string): HTMLDivElement {
@@ -262,6 +291,7 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
   showAiEstimate = false,
   startPin = null,
   endPin = null,
+  liveLocationPin = null,
   pickMode = 'none',
   height = '340px',
   onSelectSegment,
@@ -272,6 +302,7 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
   const popupRef = useRef<maplibregl.Popup | null>(null);
   const startMarkerRef = useRef<maplibregl.Marker | null>(null);
   const endMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const liveMarkerRef = useRef<maplibregl.Marker | null>(null);
   const styleReadyRef = useRef(false);
   const lastFittedRouteIdRef = useRef<string | null>(null);
   const lastBoundsRef = useRef<maplibregl.LngLatBounds | null>(null);
@@ -495,6 +526,30 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
         }
       });
 
+      map.addSource('live-gps-accuracy', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: 'live-gps-accuracy-fill',
+        type: 'fill',
+        source: 'live-gps-accuracy',
+        paint: {
+          'fill-color': '#2563EB',
+          'fill-opacity': 0.12,
+        },
+      });
+      map.addLayer({
+        id: 'live-gps-accuracy-outline',
+        type: 'line',
+        source: 'live-gps-accuracy',
+        paint: {
+          'line-color': '#2563EB',
+          'line-width': 1.25,
+          'line-opacity': 0.45,
+        },
+      });
+
       styleReadyRef.current = true;
       if (initial.bounds) {
         map.fitBounds(initial.bounds, {
@@ -514,6 +569,8 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
       startMarkerRef.current = null;
       endMarkerRef.current?.remove();
       endMarkerRef.current = null;
+      liveMarkerRef.current?.remove();
+      liveMarkerRef.current = null;
       popup.remove();
       map.remove();
       mapRef.current = null;
@@ -591,6 +648,41 @@ export const RouteCoverageMap: React.FC<RouteCoverageMapProps> = ({
     if (!map) return;
     map.getCanvas().style.cursor = pickMode !== 'none' ? 'crosshair' : '';
   }, [pickMode, schematicMode]);
+
+  // Sync live opt-in GPS position marker + accuracy circle without disturbing user pan/zoom/rotate/tilt
+  useEffect(() => {
+    const map = mapRef.current;
+    if (schematicMode || !map) return;
+
+    const accSrc = map.getSource('live-gps-accuracy') as maplibregl.GeoJSONSource | undefined;
+    if (!liveLocationPin) {
+      liveMarkerRef.current?.remove();
+      liveMarkerRef.current = null;
+      accSrc?.setData({ type: 'FeatureCollection', features: [] });
+      return;
+    }
+
+    if (!liveMarkerRef.current) {
+      liveMarkerRef.current = new maplibregl.Marker({
+        element: makeLiveGpsElement(),
+        anchor: 'center',
+      })
+        .setLngLat([liveLocationPin.lng, liveLocationPin.lat])
+        .addTo(map);
+    } else {
+      liveMarkerRef.current.setLngLat([liveLocationPin.lng, liveLocationPin.lat]);
+    }
+
+    const accM = liveLocationPin.accuracyMeters;
+    if (accSrc && typeof accM === 'number' && Number.isFinite(accM) && accM > 0) {
+      accSrc.setData({
+        type: 'FeatureCollection',
+        features: [makeApproxCircleGeoJson(liveLocationPin.lat, liveLocationPin.lng, Math.max(12, accM))],
+      });
+    } else {
+      accSrc?.setData({ type: 'FeatureCollection', features: [] });
+    }
+  }, [schematicMode, liveLocationPin]);
 
   const zoomIn = () => mapRef.current?.zoomIn({ duration: 220 });
   const zoomOut = () => mapRef.current?.zoomOut({ duration: 220 });

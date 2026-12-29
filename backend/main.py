@@ -688,6 +688,9 @@ def root():
         "docs": "/docs",
         "openapi": "/openapi.json",
         "gps_used": False,
+        "gps_supported": True,
+        "gps_mode": "opt_in_browser_geolocation",
+        "gps_permission_policy": "user_initiated_start_journey_only",
     }
 
 
@@ -701,6 +704,13 @@ def health(db: Session = Depends(get_db)):
         "database_connected": connected,
         "auth_mode": "supabase_jwt" if SUPABASE_URL else "local_jwt",
         "gps_used": False,
+        "gps_supported": True,
+        "gps_mode": "opt_in_browser_geolocation",
+        "gps_permission_policy": "user_initiated_start_journey_only",
+        "gps_note": (
+            "Opt-in browser Geolocation activates only when the user clicks Start Journey. "
+            "GPS provides coordinates only, never cellular dBm signal strength."
+        ),
         "counts": {
             "users": db.query(UserAccount).count(),
             "contacts": db.query(TrustedContact).count(),
