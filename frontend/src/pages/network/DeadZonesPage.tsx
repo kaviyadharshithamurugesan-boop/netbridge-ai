@@ -59,8 +59,9 @@ export const DeadZonesPage: React.FC = () => {
       )}
 
       <HonestyNotice>
-        Because NetBridge AI is <strong>GPS-free</strong>, cell-based positioning cannot guarantee exact 300-metre
-        precision in remote hills. Advance warnings display approximate distances based on route checkpoints.
+        Without real drive-test logs or active opt-in GPS tracking on <strong>Live Location</strong>, advance
+        warnings display approximate route-checkpoint distances only. Estimated dead zones are never presented as
+        live measured outages.
       </HonestyNotice>
 
       <div className="grid gap-4 md:grid-cols-2">

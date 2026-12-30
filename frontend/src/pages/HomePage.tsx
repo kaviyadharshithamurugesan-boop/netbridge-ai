@@ -335,7 +335,7 @@ export const HomePage: React.FC = () => {
             <p className="mt-1 text-xs tabular-nums text-ink-soft">
               Signal:{' '}
               <strong className="text-ink">
-                {sim.isOfflineSimulated ? '—' : `${currentSegment.signalDbm} dBm`}
+                {sim.isOfflineSimulated || currentSegment.signalDbm == null ? '—' : `${currentSegment.signalDbm} dBm`}
               </strong>{' '}
               · {currentSegment.source}
             </p>

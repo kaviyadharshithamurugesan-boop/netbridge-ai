@@ -592,6 +592,7 @@ def build_route_from_ors_feature(
     dead_zone_count = 0
     measured_segment_count = 0
     insufficient_segment_count = 0
+    outdated_segment_count = 0
     risk_acc = 0.0
     risk_samples = 0
 
@@ -667,6 +668,10 @@ def build_route_from_ors_feature(
         eff_quality = evaluated["segmentQuality"]
         eff_tech = evaluated["segmentTech"]
         eff_dbm = evaluated["segmentDbm"]
+        eff_metric_type = evaluated.get("segmentMetricType", "UNKNOWN")
+        eff_m_qual = evaluated.get("segmentMeasurementQuality", "invalid")
+        eff_age_label = evaluated.get("segmentAgeLabel", "none")
+        eff_outdated = bool(evaluated.get("isOutdated", False))
         seg_source = evaluated["segmentSource"]
         seg_conf = evaluated["segmentConfidence"]
         seg_sample_count = evaluated["segmentSampleCount"]
@@ -680,13 +685,19 @@ def build_route_from_ors_feature(
             insufficient_segment_count += 1
         else:
             measured_segment_count += 1
+            if eff_outdated:
+                outdated_segment_count += 1
             if eff_quality == "no_signal":
                 dead_zone_count += 1
                 risk_acc += 95.0
-            elif eff_quality == "weak":
-                risk_acc += 65.0
-            elif eff_quality == "moderate":
+            elif eff_quality in ("very_weak", "weak"):
+                risk_acc += 72.0
+            elif eff_quality == "low":
+                risk_acc += 55.0
+            elif eff_quality in ("medium", "moderate"):
                 risk_acc += 30.0
+            elif eff_quality == "high":
+                risk_acc += 16.0
             else:
                 risk_acc += 8.0
             risk_samples += 1
@@ -713,6 +724,10 @@ def build_route_from_ors_feature(
                 "endKm": end_km,
                 "quality": eff_quality,
                 "tech": eff_tech,
+                "metricType": eff_metric_type,
+                "measurementQuality": eff_m_qual,
+                "measurementAgeLabel": eff_age_label,
+                "isOutdated": eff_outdated,
                 "signalDbm": eff_dbm,
                 "confidence": seg_conf,
                 "sampleCount": seg_sample_count,
@@ -760,7 +775,9 @@ def build_route_from_ors_feature(
         "recommendedOperator": recommended_op,
         "measuredSegmentCount": measured_segment_count,
         "insufficientSegmentCount": insufficient_segment_count,
+        "outdatedSegmentCount": outdated_segment_count,
         "hasInsufficientData": insufficient_segment_count > 0,
+        "hasOutdatedData": outdated_segment_count > 0,
         "thresholdPolicy": POLICY_VERSION,
         "terrain": f"OpenRouteService Road Route · {len(built_segments)} segments",
         "saved": True,

@@ -56,11 +56,16 @@ export const CoverageExplorerPage: React.FC = () => {
               </div>
               <div className="mt-2 flex flex-wrap gap-2">
                 <SourceTag label={s.source} tone={s.source.includes('Measured') ? 'measured' : 'predicted'} />
-                <SourceTag label={`Conf ${Math.round(s.confidence * 100)}%`} tone="demo" />
+                <SourceTag
+                  label={eff.quality === 'insufficient_data' ? 'No verified reading' : `Conf ${Math.round(s.confidence * 100)}%`}
+                  tone="demo"
+                />
                 <SourceTag label={`${s.startKm}–${s.endKm} km`} tone="gpsfree" />
               </div>
               <p className="mt-2 text-xs text-ink-soft">
-                {eff.tech} · {eff.dbm} dBm · Elevation {s.elevationM} m. {s.note}
+                {eff.quality === 'insufficient_data'
+                  ? `No reading · Elevation ${s.elevationM} m. ${s.note}`
+                  : `${eff.tech} · ${eff.dbm != null ? `${eff.dbm} dBm` : 'No reading'} · Elevation ${s.elevationM} m. ${s.note}`}
               </p>
             </div>
           );

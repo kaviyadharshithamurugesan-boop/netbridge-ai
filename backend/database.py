@@ -531,7 +531,7 @@ class CommunityMeasurement(Base):
 # 10. Verified Drive-Test CSV Imports (strictly separate from demo/synthetic data)
 # ---------------------------------------------------------------------------
 class DriveTestMeasurement(Base):
-    """Validated real signal logs imported from Android drive-test CSV files."""
+    """Validated real signal logs imported from Android drive-test CSV files or native telemetry."""
 
     __tablename__ = "drive_test_measurements"
 
@@ -541,8 +541,23 @@ class DriveTestMeasurement(Base):
     batch_id = Column(String(64), nullable=False, index=True)
     operator = Column(String(32), nullable=False, index=True)
     technology = Column(String(16), nullable=False, index=True)
+    metric_type = Column(String(24), nullable=True)  # NR_SSRSRP | LTE_RSRP | UMTS_RSCP | GSM_RSSI | NONE
     signal_dbm = Column(Integer, nullable=True)
+    rsrq_db = Column(Float, nullable=True)
+    sinr_db = Column(Float, nullable=True)
     quality = Column(String(24), nullable=False)
+    measurement_quality = Column(String(16), nullable=True)  # high | medium | low | invalid
+    sim_slot = Column(Integer, nullable=True)
+    subscription_id = Column(Integer, nullable=True)
+    mcc = Column(String(8), nullable=True)
+    mnc = Column(String(8), nullable=True)
+    cell_id_hash = Column(String(64), nullable=True)
+    location_accuracy_m = Column(Float, nullable=True)
+    android_sdk_int = Column(Integer, nullable=True)
+    device_model = Column(String(96), nullable=True)
+    service_state = Column(String(32), nullable=True)
+    is_registered = Column(Boolean, nullable=True)
+    is_serving_cell = Column(Boolean, nullable=True)
     lat = Column(Float, nullable=False, index=True)
     lng = Column(Float, nullable=False, index=True)
     measured_at = Column(DateTime(timezone=True), nullable=False, index=True)

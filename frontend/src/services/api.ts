@@ -133,6 +133,19 @@ export interface MeasurementSummary {
   isDemo: boolean;
 }
 
+export interface ModelMetricsResponse {
+  dataset?: string;
+  model_name?: string;
+  samples_train?: number;
+  samples_test?: number;
+  precision?: number;
+  recall?: number;
+  f1_score?: number;
+  accuracy?: number;
+  mae_dbm?: number;
+  rmse_dbm?: number;
+}
+
 export const api = {
   health: () => request<{ status: string; database_type: string; database_connected: boolean }>('/health'),
   bootstrap: () => request<BootstrapPayload>('/bootstrap'),
@@ -250,12 +263,29 @@ export const api = {
   createPostcard: (card: Omit<PostcardData, 'id'>) =>
     request<PostcardData>('/postcards', { method: 'POST', body: JSON.stringify(card) }),
 
-  // Drive-Test CSV Importer (real Android field logs)
+  // Drive-Test CSV Importer & Native Android Telemetry
   importDriveTestCsv: (csvText: string) =>
     request<CsvImportResult>('/measurements/import-csv', {
       method: 'POST',
       body: JSON.stringify({ csvText }),
     }),
+  submitNativeTelemetry: (payload: {
+    user_consented: boolean;
+    location_consented: boolean;
+    samples: Record<string, unknown>[];
+  }) =>
+    request<{
+      batchId: string;
+      importedCount: number;
+      duplicateCount: number;
+      rejectedCount: number;
+      sourceType: string;
+      isDemo: boolean;
+    }>('/measurements/native-telemetry', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getModelMetrics: () => request<ModelMetricsResponse>('/model/metrics'),
   getMeasurementsSummary: () => request<MeasurementSummary>('/measurements/summary'),
   getCsvTemplateUrl: () => `${API_BASE}/measurements/template.csv`,
   getSyntheticSampleCsvUrl: () => `${API_BASE}/measurements/sample-synthetic.csv`,

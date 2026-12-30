@@ -287,7 +287,7 @@ def run_routing_tests() -> dict:
         "community_measurement_per_operator_honest",
         blended_seg["source"] == "Sparse Measured (Community)"
         and blended_seg["operatorScores"]["Airtel"]["dbm"] == -118
-        and blended_seg["operatorScores"]["Airtel"]["quality"] == "no_signal"
+        and blended_seg["operatorScores"]["Airtel"]["quality"] == "very_weak"  # -118 dBm LTE_RSRP -> 6-tier 'very_weak' (-120..-111)
         and blended_seg["operatorScores"]["Jio"]["quality"] == "insufficient_data"
         and blended_seg["operatorScores"]["Vi"]["quality"] == "insufficient_data"
         and blended_seg["operatorScores"]["BSNL"]["quality"] == "insufficient_data",
@@ -393,7 +393,7 @@ def run_routing_tests() -> dict:
                 "operator": "Jio",
                 "technology": "5G",
                 "signal_dbm": -88,
-                "quality": "excellent",  # backend must re-classify -88 dBm 5G as 'moderate'
+                "quality": "excellent",  # backend must re-classify -88 dBm 5G NR_SSRSRP as 'high' (-90..-81)
                 "area_label": "Erode Junction",
                 "approx_lat": 11.34,
                 "approx_lng": 77.72,
@@ -405,7 +405,7 @@ def run_routing_tests() -> dict:
         rec(
             "community_no_fabricated_metrics_and_unified_class",
             r_real_rep.status_code == 201
-            and rep_json["quality"] == "moderate"
+            and rep_json["quality"] == "high"
             and rep_json["throughputMbps"] is None
             and rep_json["latencyMs"] is None
             and rep_json["packetLossPct"] is None,

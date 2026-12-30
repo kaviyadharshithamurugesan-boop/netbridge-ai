@@ -66,10 +66,19 @@ from database import (
     is_sqlite,
 )
 from migrations import run_migrations
-from csv_importer import build_csv_template, build_synthetic_sample_csv, import_drive_test_csv
+from csv_importer import build_csv_template, build_synthetic_sample_csv, import_drive_test_csv, normalize_operator
 from ml.pipeline import NetworkCoverageModel, SegmentFeatures
 from routing import autocomplete_places, plan_real_road_route, reverse_geocode_point, _require_api_key
-from signal_policy import classify_signal_dbm, is_dbm_valid, normalize_tech
+from signal_policy import (
+    UNAVAILABLE_SENTINELS,
+    NO_SERVICE_STATES,
+    classify_signal_dbm,
+    evaluate_measurement_quality,
+    is_dbm_valid,
+    is_dbm_valid_for_metric,
+    normalize_tech,
+    resolve_metric_type,
+)
 from security import (
     create_access_token,
     decode_access_token,
@@ -568,6 +577,35 @@ class CsvImportRequest(BaseModel):
     csvText: str = Field(..., min_length=1)
 
 
+class NativeTelemetrySample(BaseModel):
+    operator: Optional[str] = None
+    mcc: Optional[str] = Field(None, max_length=8)
+    mnc: Optional[str] = Field(None, max_length=8)
+    technology: str = Field(..., max_length=32)
+    metric_type: Optional[str] = Field(None, max_length=24)
+    signal_dbm: Optional[float] = None
+    rsrq_db: Optional[float] = None
+    sinr_db: Optional[float] = None
+    sim_slot: Optional[int] = Field(None, ge=0, le=3)
+    subscription_id: Optional[int] = None
+    cell_id_hash: Optional[str] = Field(None, max_length=64)
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lng: float = Field(..., ge=-180.0, le=180.0)
+    location_accuracy_m: Optional[float] = Field(None, ge=0.0, le=100000.0)
+    measured_at: str
+    android_sdk_int: Optional[int] = Field(None, ge=21, le=45)
+    device_model: Optional[str] = Field(None, max_length=96)
+    service_state: Optional[str] = Field(None, max_length=32)
+    is_registered: Optional[bool] = None
+    is_serving_cell: Optional[bool] = None
+
+
+class NativeTelemetryBatchRequest(BaseModel):
+    user_consented: bool = False
+    location_consented: bool = False
+    samples: List[NativeTelemetrySample] = Field(..., min_length=1, max_length=500)
+
+
 class RouteUpdate(BaseModel):
     saved: Optional[bool] = None
     name: Optional[str] = None
@@ -720,7 +758,10 @@ def health(db: Session = Depends(get_db)):
             "notifications": db.query(Notification).count(),
             "community_reports": db.query(CommunityMeasurement).count(),
             "drive_test_measurements": db.query(DriveTestMeasurement)
-            .filter(DriveTestMeasurement.is_demo.is_(False), DriveTestMeasurement.source_type == "drive_test_csv")
+            .filter(
+                DriveTestMeasurement.is_demo.is_(False),
+                DriveTestMeasurement.source_type.in_(["drive_test_csv", "android_native"]),
+            )
             .count(),
             "synthetic_sample_measurements": db.query(DriveTestMeasurement)
             .filter(DriveTestMeasurement.is_demo.is_(True))
@@ -1151,13 +1192,13 @@ async def plan_route_endpoint(
     """Calculate a real road-network route via HeiGIT OpenRouteService and align coverage segments to it."""
     _resolve_user(db, None, authorization)
     _ensure_model_ready()
-    # Load ONLY verified non-demo measurements: real Drive-Test CSV logs + consented community reports
+    # Load ONLY verified non-demo measurements: Android native telemetry + Drive-Test CSV logs + consented community reports
     # Synthetic TEST CSV rows (is_demo=True / source_type='synthetic_sample_csv') are strictly EXCLUDED.
     dt_rows = (
         db.query(DriveTestMeasurement)
         .filter(
             DriveTestMeasurement.is_demo.is_(False),
-            DriveTestMeasurement.source_type == "drive_test_csv",
+            DriveTestMeasurement.source_type.in_(["drive_test_csv", "android_native"]),
         )
         .order_by(DriveTestMeasurement.measured_at.desc())
         .limit(2000)
@@ -1174,12 +1215,16 @@ async def plan_route_endpoint(
         {
             "operator": r.operator,
             "technology": r.technology,
+            "metric_type": r.metric_type,
             "quality": r.quality,
             "signal_dbm": r.signal_dbm,
             "approx_lat": r.lat,
             "approx_lng": r.lng,
+            "location_accuracy_m": r.location_accuracy_m,
+            "service_state": r.service_state,
+            "is_registered": r.is_registered,
             "measured_at": r.measured_at.isoformat() if r.measured_at else None,
-            "source_type": "drive_test_csv",
+            "source_type": r.source_type or "drive_test_csv",
             "is_demo": False,
         }
         for r in dt_rows
@@ -1814,6 +1859,158 @@ def download_synthetic_sample_csv():
     )
 
 
+@app.post("/api/measurements/native-telemetry", status_code=201)
+def ingest_native_telemetry(
+    req: NativeTelemetryBatchRequest,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """Ingest consented real Android native TelephonyManager signal readings (dual-SIM aware)."""
+    import hashlib as _hashlib
+
+    user = _resolve_user(db, None, authorization)
+    if not req.user_consented or not req.location_consented:
+        raise HTTPException(
+            status_code=403,
+            detail="Explicit user consent AND location permission consent are required before storing native telemetry.",
+        )
+
+    now = datetime.now(timezone.utc)
+    batch_id = f"nat-{uuid.uuid4().hex[:10]}"
+    inserted = 0
+    duplicates = 0
+    rejected: List[Dict[str, Any]] = []
+    to_add: List[DriveTestMeasurement] = []
+    seen: set[str] = set()
+
+    for idx, s in enumerate(req.samples):
+        op = normalize_operator(s.operator, mcc=s.mcc, mnc=s.mnc)
+        if not op:
+            rejected.append({"index": idx, "reason": f"Unsupported operator '{s.operator or f'{s.mcc}/{s.mnc}'}'."})
+            continue
+        norm_tech = normalize_tech(s.technology)
+        metric_type = resolve_metric_type(norm_tech, s.metric_type)
+        svc_state = str(s.service_state or "").strip().upper() or "STATE_IN_SERVICE"
+        is_no_service = svc_state in NO_SERVICE_STATES or metric_type == "NONE"
+
+        # Parse ISO timestamp
+        ts_raw = s.measured_at.strip()
+        if ts_raw.endswith("Z"):
+            ts_raw = ts_raw[:-1] + "+00:00"
+        try:
+            measured_at = datetime.fromisoformat(ts_raw)
+            if measured_at.tzinfo is None:
+                measured_at = measured_at.replace(tzinfo=timezone.utc)
+            else:
+                measured_at = measured_at.astimezone(timezone.utc)
+        except ValueError:
+            rejected.append({"index": idx, "reason": f"Invalid timestamp '{s.measured_at}'."})
+            continue
+
+        age_days = max(0.0, (now - measured_at).total_seconds() / 86400.0)
+        if (measured_at - now).total_seconds() > 86400.0:
+            rejected.append({"index": idx, "reason": "Timestamp is too far in the future."})
+            continue
+
+        # Convert Android CellInfo.UNAVAILABLE sentinels (2147483647, etc.) to None — NEVER 0 or no_signal
+        raw_dbm = s.signal_dbm
+        clean_dbm: Optional[int]
+        if raw_dbm is None:
+            clean_dbm = None
+        else:
+            try:
+                rounded = int(round(float(raw_dbm)))
+                if rounded == 0 or rounded in UNAVAILABLE_SENTINELS:
+                    clean_dbm = None
+                else:
+                    clean_dbm = rounded
+            except (TypeError, ValueError):
+                clean_dbm = None
+
+        if not is_no_service:
+            if clean_dbm is None or not is_dbm_valid_for_metric(clean_dbm, metric_type):
+                rejected.append(
+                    {
+                        "index": idx,
+                        "reason": f"Unavailable or invalid signal_dbm ({raw_dbm}) for metric '{metric_type}' — stored as excluded, never inferred as No Signal.",
+                    }
+                )
+                continue
+
+        quality = classify_signal_dbm(clean_dbm, norm_tech, metric_type=metric_type, service_state=svc_state)
+        m_qual = evaluate_measurement_quality(
+            metric_type=metric_type,
+            signal_dbm=clean_dbm,
+            service_state=svc_state,
+            location_accuracy_m=s.location_accuracy_m,
+            is_registered=s.is_registered,
+            source_type="android_native",
+            age_days=age_days,
+        )
+
+        # Clean optional RSRQ / SINR sentinels too
+        rsrq_val = None if (s.rsrq_db is None or int(round(s.rsrq_db)) in UNAVAILABLE_SENTINELS) else float(s.rsrq_db)
+        sinr_val = None if (s.sinr_db is None or int(round(s.sinr_db)) in UNAVAILABLE_SENTINELS) else float(s.sinr_db)
+
+        raw_key = f"android_native|{op}|{s.sim_slot}|{metric_type}|{measured_at.strftime('%Y-%m-%dT%H:%M:%S')}|{round(s.lat, 5)}|{round(s.lng, 5)}|{clean_dbm}"
+        d_hash = _hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+        if d_hash in seen:
+            duplicates += 1
+            continue
+        seen.add(d_hash)
+        if db.query(DriveTestMeasurement.id).filter(DriveTestMeasurement.dedup_hash == d_hash).first():
+            duplicates += 1
+            continue
+
+        to_add.append(
+            DriveTestMeasurement(
+                id=f"nat-{uuid.uuid4().hex[:12]}",
+                dedup_hash=d_hash,
+                user_id=user.id,
+                batch_id=batch_id,
+                operator=op,
+                technology=norm_tech if not is_no_service else "None",
+                metric_type="NONE" if is_no_service else metric_type,
+                signal_dbm=clean_dbm,
+                rsrq_db=rsrq_val,
+                sinr_db=sinr_val,
+                quality=quality,
+                measurement_quality=m_qual,
+                sim_slot=s.sim_slot,
+                subscription_id=s.subscription_id,
+                mcc=s.mcc,
+                mnc=s.mnc,
+                cell_id_hash=s.cell_id_hash,
+                location_accuracy_m=s.location_accuracy_m,
+                android_sdk_int=s.android_sdk_int,
+                device_model=s.device_model,
+                service_state=svc_state,
+                is_registered=s.is_registered,
+                is_serving_cell=s.is_serving_cell,
+                lat=round(s.lat, 6),
+                lng=round(s.lng, 6),
+                measured_at=measured_at,
+                source_type="android_native",
+                is_demo=False,
+            )
+        )
+
+    if to_add:
+        db.add_all(to_add)
+        db.commit()
+        inserted = len(to_add)
+
+    return {
+        "batchId": batch_id,
+        "importedCount": inserted,
+        "duplicateCount": duplicates,
+        "rejectedCount": len(rejected),
+        "rejected": rejected[:50],
+        "sourceType": "android_native",
+        "isDemo": False,
+    }
+
+
 @app.get("/api/measurements/summary")
 def get_measurements_summary(
     authorization: Optional[str] = Header(None),
@@ -1838,7 +2035,7 @@ def get_measurements_summary(
     oldest: Optional[datetime] = None
     newest: Optional[datetime] = None
     for op, tech, ts, is_demo, src_type in rows:
-        if is_demo or src_type != "drive_test_csv":
+        if is_demo or src_type not in ("drive_test_csv", "android_native"):
             synthetic_count += 1
             continue
         real_count += 1

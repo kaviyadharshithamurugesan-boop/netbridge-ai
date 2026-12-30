@@ -16,6 +16,7 @@ MIGRATIONS: list[tuple[str, str]] = [
     ("001_initial_core_tables", "Ensure core users, contacts, routes, emergency_events & community_measurements tables exist"),
     ("002_extended_schema_columns", "Add new profile, consent, route, contact and community columns to existing tables"),
     ("003_full_domain_tables", "Create all 20+ NetBridge AI tables with foreign keys, relationships and indexes"),
+    ("004_signal_telemetry_metadata", "Add metric_type, measurement_quality, RSRQ/SINR, dual-SIM and device metadata columns to drive_test_measurements"),
 ]
 
 
@@ -75,6 +76,28 @@ def run_migrations() -> dict:
         [
             ("data_quality", "VARCHAR(48) DEFAULT 'Community Submitted'"),
             ("is_demo", bool_false),
+        ],
+    )
+    # Additive, non-destructive telemetry metadata columns for real Android native & CSV logs
+    bool_null = "BOOLEAN" if is_sqlite else "BOOLEAN"
+    added_columns += _add_missing_columns(
+        "drive_test_measurements",
+        [
+            ("metric_type", "VARCHAR(24)"),
+            ("rsrq_db", "FLOAT"),
+            ("sinr_db", "FLOAT"),
+            ("measurement_quality", "VARCHAR(16)"),
+            ("sim_slot", "INTEGER"),
+            ("subscription_id", "INTEGER"),
+            ("mcc", "VARCHAR(8)"),
+            ("mnc", "VARCHAR(8)"),
+            ("cell_id_hash", "VARCHAR(64)"),
+            ("location_accuracy_m", "FLOAT"),
+            ("android_sdk_int", "INTEGER"),
+            ("device_model", "VARCHAR(96)"),
+            ("service_state", "VARCHAR(32)"),
+            ("is_registered", bool_null),
+            ("is_serving_cell", bool_null),
         ],
     )
 

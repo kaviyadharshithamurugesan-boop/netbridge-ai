@@ -246,7 +246,7 @@ class TestCsvDriveTestImporter(unittest.TestCase):
             self.assertEqual(airtel_score["source"], "Verified Measured (Drive Test)")
             self.assertEqual(airtel_score["sampleCount"], 3)
             self.assertEqual(airtel_score["tech"], "4G")
-            self.assertEqual(airtel_score["quality"], "moderate")
+            self.assertEqual(airtel_score["quality"], "high")  # -89 dBm LTE_RSRP -> 6-tier 'high' (-90..-81)
 
             # Other operators MUST stay Insufficient Data with AI modelEstimate hints (never converted to measured)
             for other_op in ("Jio", "Vi", "BSNL"):

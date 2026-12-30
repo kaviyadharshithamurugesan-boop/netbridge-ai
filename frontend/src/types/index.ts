@@ -1,4 +1,13 @@
-export type SignalQuality = 'excellent' | 'moderate' | 'weak' | 'no_signal' | 'insufficient_data';
+export type SignalQuality =
+  | 'excellent'
+  | 'high'
+  | 'medium'
+  | 'moderate' // legacy alias for medium
+  | 'low'
+  | 'weak' // legacy alias for low/very_weak
+  | 'very_weak'
+  | 'no_signal'
+  | 'insufficient_data';
 export type OperatorName = 'Jio' | 'Airtel' | 'Vi' | 'BSNL';
 export type ReachabilityStatus =
   | 'Online and Reachable'
@@ -40,6 +49,10 @@ export interface OperatorScoreDetail {
   quality: SignalQuality;
   dbm: number | null;
   tech: string;
+  metricType?: string;
+  measurementQuality?: 'high' | 'medium' | 'low' | 'invalid';
+  measurementAgeLabel?: string;
+  isOutdated?: boolean;
   sampleCount?: number;
   source?: string;
   confidence?: number;
@@ -62,6 +75,10 @@ export interface RouteSegment {
   endKm: number;
   quality: SignalQuality;
   tech: '5G' | '4G' | '3G' | '2G' | 'None' | 'Unknown';
+  metricType?: string;
+  measurementQuality?: 'high' | 'medium' | 'low' | 'invalid';
+  measurementAgeLabel?: string;
+  isOutdated?: boolean;
   signalDbm: number | null;
   confidence: number;
   sampleCount?: number;
@@ -111,7 +128,9 @@ export interface PlannedRoute {
   recommendedOperator: OperatorName | 'Insufficient Data' | string;
   measuredSegmentCount?: number;
   insufficientSegmentCount?: number;
+  outdatedSegmentCount?: number;
   hasInsufficientData?: boolean;
+  hasOutdatedData?: boolean;
   thresholdPolicy?: string;
   isAlternative?: boolean;
   terrain: string;

@@ -15,9 +15,13 @@ import { SIGNAL_META } from '../data/mockData';
 import { OperatorName, PlannedRoute, RouteSegment, SignalQuality } from '../types';
 
 const ESTIMATE_RANK: Record<SignalQuality, number> = {
-  excellent: 3,
-  moderate: 2,
+  excellent: 5,
+  high: 4,
+  medium: 3,
+  moderate: 3,
+  low: 2,
   weak: 1,
+  very_weak: 1,
   no_signal: 0,
   insufficient_data: -1,
 };

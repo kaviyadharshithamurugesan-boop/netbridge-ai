@@ -29,7 +29,13 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from database import DriveTestMeasurement
-from signal_policy import classify_signal_dbm, is_dbm_valid, normalize_tech
+from signal_policy import (
+    classify_signal_dbm,
+    evaluate_measurement_quality,
+    is_dbm_valid,
+    normalize_tech,
+    resolve_metric_type,
+)
 
 MAX_CSV_BYTES = 2 * 1024 * 1024  # 2 MB
 MAX_CSV_ROWS = 5000
@@ -511,6 +517,16 @@ def import_drive_test_csv(
 
         is_synth = _row_is_synthetic(row, header_map, force_synthetic)
         source_type = "synthetic_sample_csv" if is_synth else "drive_test_csv"
+        metric_type = resolve_metric_type(tech)
+        svc_state = "STATE_OUT_OF_SERVICE" if tech == "None" else "STATE_IN_SERVICE"
+        age_days = max(0.0, (ref_now - measured_at).total_seconds() / 86400.0)
+        m_qual = evaluate_measurement_quality(
+            metric_type=metric_type,
+            signal_dbm=signal_dbm,
+            service_state=svc_state,
+            source_type="drive_test_csv",
+            age_days=age_days,
+        )
         d_hash = _make_dedup_hash(op, tech, measured_at, lat, lng, signal_dbm, source_type)
         if d_hash in seen_hashes:
             duplicate_count += 1
@@ -525,8 +541,11 @@ def import_drive_test_csv(
                 batch_id=batch_id,
                 operator=op,
                 technology=tech,
+                metric_type=metric_type,
                 signal_dbm=signal_dbm,
                 quality=quality,
+                measurement_quality=m_qual,
+                service_state=svc_state,
                 lat=round(lat, 6),
                 lng=round(lng, 6),
                 measured_at=measured_at,

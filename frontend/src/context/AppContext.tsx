@@ -340,9 +340,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [activeRoute, safeIndex, currentSegment.startKm]);
 
   const nextRecovery = useMemo(() => {
-    if (effectiveQuality !== 'no_signal' && effectiveQuality !== 'weak') return null;
+    if (effectiveQuality !== 'no_signal' && effectiveQuality !== 'weak' && effectiveQuality !== 'very_weak' && effectiveQuality !== 'low') return null;
     for (let i = safeIndex + 1; i < activeRoute.segments.length; i++) {
-      if (activeRoute.segments[i].quality === 'moderate' || activeRoute.segments[i].quality === 'excellent') {
+      if (
+        activeRoute.segments[i].quality === 'medium' ||
+        activeRoute.segments[i].quality === 'moderate' ||
+        activeRoute.segments[i].quality === 'high' ||
+        activeRoute.segments[i].quality === 'excellent'
+      ) {
         return {
           segment: activeRoute.segments[i],
           distanceKm: Math.max(0.8, Number((activeRoute.segments[i].startKm - currentSegment.startKm).toFixed(1))),
@@ -356,7 +361,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (state.sim.isOfflineSimulated || effectiveQuality === 'no_signal') return 'Currently Unreachable';
     if (currentSegment.note?.toLowerCase().includes('recovers') && safeIndex > 0) return 'Network Restored';
     if (nextDeadZone && nextDeadZone.distanceKm <= 10) return 'Entering a Dead Zone';
-    if (effectiveQuality === 'weak') return 'Network Becoming Weak';
+    if (effectiveQuality === 'weak' || effectiveQuality === 'very_weak' || effectiveQuality === 'low') return 'Network Becoming Weak';
     return 'Online and Reachable';
   }, [state.sim.isOfflineSimulated, effectiveQuality, currentSegment.note, safeIndex, nextDeadZone]);
 
@@ -403,9 +408,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         message: 'Great! You completed your journey safely.',
       };
     }
+    if (effectiveQuality === 'insufficient_data') {
+      return {
+        mood: 'greeting',
+        message: `Ready for a safe journey, ${state.profile.name}? No verified signal readings yet for this road section.`,
+      };
+    }
     return {
       mood: 'greeting',
-      message: `Ready for a safe journey, ${state.profile.name}? Cell signal looks ${effectiveQuality} right now.`,
+      message: `Ready for a safe journey, ${state.profile.name}? Signal status looks ${effectiveQuality.replace(/_/g, ' ')} right now.`,
     };
   }, [state.sim.isSosActive, reachabilityStatus, safeIndex, activeRoute.segments.length, state.profile.name, effectiveQuality]);
 

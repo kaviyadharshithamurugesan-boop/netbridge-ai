@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  NetBridge AI — Minimal Required Android Permissions for Real Cellular Signal Measurement.
+  STRICT PRIVACY POLICY:
+  - NO READ_SMS / SEND_SMS / RECEIVE_SMS
+  - NO READ_CALL_LOG
+  - NO READ_CONTACTS
+  - Location & READ_PHONE_STATE MUST be requested at runtime ONLY after explicit user consent.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Required by Android OS to access CellInfo / CellIdentity / SignalStrength metrics -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+
+    <!-- Required to enumerate dual-SIM subscriptions (SubscriptionManager), carrier names, and ServiceState -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+
+    <!-- Normal permissions (no runtime popup) -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!--
+      OPTIONAL (only if background drive-test logging is explicitly enabled later on Android 14+):
+      <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+      <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    -->
+</manifest>

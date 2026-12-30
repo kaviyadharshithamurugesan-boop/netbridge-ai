@@ -26,9 +26,13 @@ import { HonestyNotice, SectionHeader, SignalBadge, SourceTag } from '../../comp
 type PickerMode = 'search' | 'coords' | 'map';
 
 const ESTIMATE_RANK: Record<SignalQuality, number> = {
-  excellent: 3,
-  moderate: 2,
+  excellent: 5,
+  high: 4,
+  medium: 3,
+  moderate: 3,
+  low: 2,
   weak: 1,
+  very_weak: 1,
   no_signal: 0,
   insufficient_data: -1,
 };
@@ -739,6 +743,13 @@ export const RoutePlannerPage: React.FC = () => {
         </div>
       )}
 
+      {activeRoute.hasOutdatedData && (
+        <div className="rounded-2xl border border-amber-400/40 bg-amber-50 px-4 py-3 text-xs font-medium text-amber-900">
+          Warning: {activeRoute.outdatedSegmentCount ?? 0} measured section(s) on this route are older than 90 days
+          (<strong>Outdated</strong>). Upload fresh drive-test logs for up-to-date coverage verification.
+        </div>
+      )}
+
       {/* Route switcher pills */}
       <div className="flex flex-wrap gap-2">
         {routes.map((rt) => (
@@ -923,12 +934,19 @@ export const RoutePlannerPage: React.FC = () => {
                     </p>
                     <p className="text-[11px] text-ink-soft">
                       {seg.elevationM} m elev · {activeEst ? 'AI Estimated (Not Measured)' : eff.source}
-                      {!activeEst && typeof eff.sampleCount === 'number' ? ` (n=${eff.sampleCount})` : ''} ·{' '}
+                      {!activeEst && typeof eff.sampleCount === 'number' ? ` (n=${eff.sampleCount})` : ''}
+                      {!activeEst && seg.metricType && seg.metricType !== 'UNKNOWN' && seg.metricType !== 'NONE'
+                        ? ` · ${seg.metricType}`
+                        : ''}
+                      {!activeEst && seg.measurementAgeLabel && seg.measurementAgeLabel !== 'none'
+                        ? ` · ${seg.measurementAgeLabel}`
+                        : ''}{' '}
+                      ·{' '}
                       {activeEst
                         ? 'No measured confidence'
                         : eff.quality === 'insufficient_data'
                           ? 'No verified reading'
-                          : `Confidence ${Math.round(eff.confidence * 100)}%`}
+                          : `Confidence ${Math.round(eff.confidence * 100)}%${seg.measurementQuality && seg.measurementQuality !== 'invalid' ? ` · Quality: ${seg.measurementQuality}` : ''}`}
                     </p>
                     <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-ink-muted">
                       <span className="font-mono">{segCoordText}</span>

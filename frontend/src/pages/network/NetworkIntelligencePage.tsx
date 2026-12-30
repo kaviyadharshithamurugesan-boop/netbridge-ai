@@ -1,17 +1,9 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Activity, AlertTriangle, BrainCircuit, Database, Radio, ShieldCheck } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { api, ModelMetricsResponse } from '../../services/api';
 import { HonestyNotice, SectionHeader, SignalBadge, SourceTag } from '../../components/ui/Primitives';
-
-const MODEL_METRICS = [
-  { label: 'Precision', value: '0.9706', note: 'Dead-zone class' },
-  { label: 'Recall', value: '0.6735', note: 'Dead-zone class' },
-  { label: 'F1-Score', value: '0.7952', note: 'Balanced metric' },
-  { label: 'Accuracy', value: '95.17%', note: '352 test rows' },
-  { label: 'MAE', value: '3.28 dBm', note: 'Signal regression' },
-  { label: 'RMSE', value: '4.16 dBm', note: 'Signal regression' },
-];
 
 const BLACKSPOTS = [
   { name: 'Monkey Falls Shadow Canyon', route: 'Valparai Hills', avgDbm: -121, reports: 48, risk: 'Critical' },
@@ -30,6 +22,55 @@ const HEATMAP_MATRIX = [
 
 export const NetworkIntelligencePage: React.FC = () => {
   const { activeRoute, currentSegment } = useApp();
+  const [liveMetrics, setLiveMetrics] = useState<ModelMetricsResponse | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getModelMetrics()
+      .then((res) => {
+        if (active) setLiveMetrics(res);
+      })
+      .catch(() => {
+        // Leave empty when backend is offline — never display stale hardcoded metrics as live
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const modelMetricCards = [
+    {
+      label: 'Precision',
+      value: liveMetrics?.precision != null ? liveMetrics.precision.toFixed(4) : '—',
+      note: 'Dead-zone class',
+    },
+    {
+      label: 'Recall',
+      value: liveMetrics?.recall != null ? liveMetrics.recall.toFixed(4) : '—',
+      note: 'Dead-zone class',
+    },
+    {
+      label: 'F1-Score',
+      value: liveMetrics?.f1_score != null ? liveMetrics.f1_score.toFixed(4) : '—',
+      note: 'Balanced metric',
+    },
+    {
+      label: 'Accuracy',
+      value: liveMetrics?.accuracy != null ? `${(liveMetrics.accuracy * 100).toFixed(2)}%` : '—',
+      note: liveMetrics?.samples_test != null ? `${liveMetrics.samples_test} test rows` : 'Awaiting backend',
+    },
+    {
+      label: 'MAE',
+      value: liveMetrics?.mae_dbm != null ? `${liveMetrics.mae_dbm.toFixed(3)} dBm` : '—',
+      note: 'Signal regression',
+    },
+    {
+      label: 'RMSE',
+      value: liveMetrics?.rmse_dbm != null ? `${liveMetrics.rmse_dbm.toFixed(3)} dBm` : '—',
+      note: 'Signal regression',
+    },
+  ];
 
   const heatColor = (val: number) =>
     val >= 80
@@ -60,14 +101,16 @@ export const NetworkIntelligencePage: React.FC = () => {
             <div>
               <h3 className="font-display text-lg font-bold text-ink">AI Model Pipeline Evaluation</h3>
               <p className="text-xs text-ink-soft">
-                Real run output of <code>backend/ml/pipeline.py</code> (NumPy Ridge Baseline; install scikit-learn/xgboost for RF/XGBoost).
+                {liveMetrics?.model_name
+                  ? `Live output of backend/ml/pipeline.py: ${liveMetrics.model_name}.`
+                  : 'Fetching live evaluation output from backend/ml/pipeline.py (never hardcoded).'}
               </p>
             </div>
           </div>
-          <SourceTag label="Synthetic Demo Dataset (1,600 rows)" tone="predicted" />
+          <SourceTag label="Synthetic Demo Dataset (NOT Real Field Data)" tone="predicted" />
         </div>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-          {MODEL_METRICS.map((m) => (
+          {modelMetricCards.map((m) => (
             <div key={m.label} className="rounded-2xl border border-sage-400/15 bg-sage-50/75 p-3.5 text-center">
               <p className="text-[10px] font-bold uppercase tracking-wider text-ink-muted">{m.label}</p>
               <p className="mt-1 font-display text-xl font-bold tabular-nums text-teal-deep">{m.value}</p>

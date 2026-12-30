@@ -31,6 +31,22 @@ export const SIGNAL_META: Record<
     border: '#A7D3B4',
     barCount: 4,
   },
+  high: {
+    label: 'High',
+    moodLabel: 'Strong Signal',
+    color: '#3B7A5D',
+    bg: '#E3F2E9',
+    border: '#A7D3BC',
+    barCount: 4,
+  },
+  medium: {
+    label: 'Medium',
+    moodLabel: 'Steady Signal',
+    color: '#3E7B78',
+    bg: '#E2F0EF',
+    border: '#9FC8C5',
+    barCount: 3,
+  },
   moderate: {
     label: 'Moderate',
     moodLabel: 'Getting Weaker',
@@ -39,6 +55,14 @@ export const SIGNAL_META: Record<
     border: '#9FC8C5',
     barCount: 3,
   },
+  low: {
+    label: 'Low',
+    moodLabel: 'Stay Prepared',
+    color: '#B57B2C',
+    bg: '#FAF2DF',
+    border: '#E5CA94',
+    barCount: 2,
+  },
   weak: {
     label: 'Weak',
     moodLabel: 'Stay Prepared',
@@ -46,6 +70,14 @@ export const SIGNAL_META: Record<
     bg: '#FAF0DE',
     border: '#E5C591',
     barCount: 2,
+  },
+  very_weak: {
+    label: 'Very Weak',
+    moodLabel: 'Edge of Coverage',
+    color: '#C25F38',
+    bg: '#FCEEE6',
+    border: '#E8BBA5',
+    barCount: 1,
   },
   no_signal: {
     label: 'No Signal',
