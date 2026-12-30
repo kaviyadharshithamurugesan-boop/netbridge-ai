@@ -230,15 +230,23 @@ export const api = {
 
   // Emergency SOS Alerts & Retry Queue
   createEmergencyAlert: (payload: {
+    idempotency_key?: string;
     event_type: string;
     channel: CommChannel;
     location_label: string;
     location_source: string;
     accuracy_meters: number | null;
+    lat?: number | null;
+    lng?: number | null;
+    journey_status?: string;
+    network_status?: string;
+    battery_pct?: number | null;
     message: string;
     recipients: string[];
     has_connectivity: boolean;
   }) => request<EmergencyAlertRecord>('/emergency/alerts', { method: 'POST', body: JSON.stringify(payload) }),
+  retryEmergencyAlert: (id: string) =>
+    request<EmergencyAlertRecord>(`/emergency/alerts/${id}/retry`, { method: 'POST' }),
   retryPendingAlerts: () => request<{ retried: number }>('/emergency/alerts/retry', { method: 'POST' }),
   resolveSosAlert: (id: string) =>
     request<EmergencyAlertRecord>(`/emergency/alerts/${id}/resolve`, { method: 'PUT' }),

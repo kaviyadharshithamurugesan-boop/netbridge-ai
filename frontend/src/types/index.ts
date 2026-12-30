@@ -143,11 +143,20 @@ export interface PlannedRoute {
 
 export interface EmergencyAlertRecord {
   id: string;
+  idempotencyKey?: string;
   type: 'SOS' | 'Pre-emptive Alert' | 'Network Restored' | 'Check-in';
   timestamp: string;
   locationLabel: string;
   locationSource: string;
   accuracyMeters: number | null;
+  lat?: number | null;
+  lng?: number | null;
+  mapsUrl?: string | null;
+  userName?: string | null;
+  journeyStatus?: string | null;
+  networkStatus?: string | null;
+  batteryPct?: number | null;
+  auditLog?: Array<{ ts: string; event: string; status: string; note?: string; attempt?: number }>;
   status: DeliveryStatus;
   channel: CommChannel;
   recipients: string[];

@@ -336,12 +336,21 @@ class EmergencySosRecord(Base):
 
     id = Column(String(64), primary_key=True, index=True)
     user_id = Column(String(64), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    idempotency_key = Column(String(96), unique=True, nullable=True, index=True)
     event_type = Column(String(48), nullable=False, default="SOS")  # SOS | Pre-emptive Alert | Network Restored | Check-in
     status = Column(String(32), nullable=False, default="Pending")  # Sending | Sent | Pending | Failed | Delivered
     channel = Column(String(64), nullable=False, default="Local Offline Retry Queue")
     location_label = Column(String(200), nullable=False)
     location_source = Column(String(64), nullable=False, default="cell_tower_estimate")
     accuracy_meters = Column(Integer, nullable=True)
+    lat = Column(Float, nullable=True)
+    lng = Column(Float, nullable=True)
+    maps_url = Column(Text, nullable=True)
+    user_name = Column(String(120), nullable=True)
+    journey_status = Column(String(64), nullable=True)
+    network_status = Column(String(64), nullable=True)
+    battery_pct = Column(Integer, nullable=True)
+    audit_log_json = Column(Text, nullable=True)
     message = Column(Text, nullable=False)
     recipients_json = Column(Text, default="[]")
     attempts = Column(Integer, default=1)

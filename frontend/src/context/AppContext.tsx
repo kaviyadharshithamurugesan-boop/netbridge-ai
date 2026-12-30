@@ -14,6 +14,15 @@ import { useAuth } from './AuthContext';
 import { api } from '../services/api';
 import { buildCellLocationEstimate, ApproxLocationEstimate } from '../services/nativeBridge';
 import {
+  buildMapsUrl,
+  loadSosQueue,
+  makeIdempotencyKey,
+  QueuedSosPayload,
+  readBatteryPctIfSupported,
+  requestSosGpsFix,
+  saveSosQueue,
+} from '../utils/sosHelper';
+import {
   AchievementBadge,
   AppNotification,
   CommChannel,
@@ -180,9 +189,10 @@ interface AppContextValue extends PersistedSlice {
   setSimSegment: (index: number) => void;
   setActiveRouteId: (routeId: string) => void;
   toggleOfflineMode: () => void;
-  triggerSos: (note?: string, preferredChannel?: CommChannel) => EmergencyAlertRecord;
+  triggerSos: (note?: string, preferredChannel?: CommChannel) => Promise<EmergencyAlertRecord>;
   resolveSos: () => void;
-  retryPendingAlerts: () => number;
+  retryPendingAlerts: () => Promise<number>;
+  retrySingleAlert: (id: string) => Promise<void>;
   confirmManualCheckpoint: () => void;
   sendCheckIn: () => void;
   startCheckInTimer: (minutes: number | null) => void;
@@ -594,76 +604,182 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   };
 
-  const triggerSos = (note?: string, preferredChannel?: CommChannel): EmergencyAlertRecord => {
-    const isOffline = state.sim.isOfflineSimulated || currentSegment.quality === 'no_signal';
-    const recipients = state.contacts.filter((c) => c.notifySos).map((c) => c.name);
+  const triggerSos = async (note?: string, preferredChannel?: CommChannel): Promise<EmergencyAlertRecord> => {
+    const browserOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+    const isOffline = !browserOnline || state.sim.isOfflineSimulated || currentSegment.quality === 'no_signal';
+    const recipients = state.contacts.filter((c) => c.notifySos).map((c) => `${c.name} (${c.relationship})`);
     const channel: CommChannel = isOffline
       ? 'Local Offline Retry Queue'
       : preferredChannel || 'Mobile Internet';
+    const idempotencyKey = makeIdempotencyKey();
+    const localId = idempotencyKey;
 
-    // HONESTY RULE: Never fabricate "Delivered" confirmation without real carrier/recipient ACK.
-    const status =
-      isOffline || channel.includes('Android Layer') || channel.includes('Wi-Fi Calling')
-        ? 'Pending'
-        : 'Sent';
+    // Gather REAL optional telemetry without fabricating values
+    const [gpsFix, batteryPct] = await Promise.all([
+      requestSosGpsFix(4500),
+      readBatteryPctIfSupported(),
+    ]);
+    const validLat = gpsFix ? gpsFix.lat : null;
+    const validLng = gpsFix ? gpsFix.lng : null;
+    const mapsUrl = buildMapsUrl(validLat, validLng);
+    const locLabel = gpsFix
+      ? `Live GPS (${gpsFix.lat.toFixed(5)}, ${gpsFix.lng.toFixed(5)})`
+      : locationEstimate.label;
+    const locSource = gpsFix ? 'browser_gps_live' : locationEstimate.source;
+    const accMeters = gpsFix ? gpsFix.accuracyMeters : locationEstimate.accuracyMeters;
+    const netStatus = isOffline ? 'Offline / No Internet' : `Online (${navigator.onLine ? 'Browser Connected' : 'Unknown'})`;
+    const jStatus = `On route: ${activeRoute.name} (${currentSegment.name})`;
 
-    const record: EmergencyAlertRecord = {
-      id: `sos-${Date.now()}`,
+    const requiresNative = channel.includes('Android Layer') || channel.includes('Wi-Fi Calling');
+    const initialStatus = isOffline || requiresNative ? 'Pending' : 'Sending';
+
+    const localRecord: EmergencyAlertRecord = {
+      id: localId,
+      idempotencyKey,
       type: 'SOS',
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ' IST',
-      locationLabel: locationEstimate.label,
-      locationSource: locationEstimate.source.replace(/_/g, ' '),
-      accuracyMeters: locationEstimate.accuracyMeters,
-      status,
+      locationLabel: locLabel,
+      locationSource: locSource,
+      accuracyMeters: accMeters,
+      lat: validLat,
+      lng: validLng,
+      mapsUrl,
+      userName: state.profile.name,
+      journeyStatus: jStatus,
+      networkStatus: netStatus,
+      batteryPct,
+      status: initialStatus,
       channel,
-      recipients: recipients.length ? recipients : ['Emergency Priority Contact'],
+      recipients,
       message:
         note?.trim() ||
-        `EMERGENCY SOS: Immediate attention requested. Last known area: ${locationEstimate.label}.`,
+        `EMERGENCY SOS from ${state.profile.name}. Location: ${locLabel}.${mapsUrl ? ` Map: ${mapsUrl}` : ''} Network: ${netStatus}. Battery: ${batteryPct != null ? `${batteryPct}%` : 'Unavailable'}.`,
       attempts: 1,
       honestNote: isOffline
-        ? 'Complete blackout detected — NO message can reach remote contacts without a signal path. Saved locally for automatic retry.'
-        : channel.includes('Android Layer')
-        ? 'Native Android SMS / SIM hardware bridge required — queued until packaged as Android app.'
-        : 'Demo relay recorded as Sent (NOT confirmed Delivered). Real delivery requires FCM/SMS provider.',
+        ? 'Offline — saved securely in local retry queue. Will retry automatically when internet returns. Web app cannot send SMS.'
+        : requiresNative
+          ? 'SMS / Secondary SIM delivery is NOT supported from the web app — requires native Android integration.'
+          : 'Sending to backend — awaiting confirmation before marking Sent...',
     };
 
     setState((prev) => ({
       ...prev,
-      alerts: [record, ...prev.alerts],
+      alerts: [localRecord, ...prev.alerts],
       sim: { ...prev.sim, isSosActive: true, lastUpdatedIso: new Date().toISOString() },
-      notifications: pushNotification(
-        {
-          category: 'safety',
-          title: isOffline ? 'SOS Queued Locally (No Signal Path)' : 'Emergency SOS Alert Initiated',
-          body: record.honestNote,
-          severity: 'critical',
-          link: '/emergency-history',
-        },
-        prev,
-      ),
     }));
 
-    syncWrite(
-      api.createEmergencyAlert({
+    const queuedPayload: QueuedSosPayload = {
+      localId,
+      idempotency_key: idempotencyKey,
+      event_type: 'SOS',
+      channel,
+      location_label: locLabel,
+      location_source: locSource,
+      accuracy_meters: accMeters,
+      lat: validLat,
+      lng: validLng,
+      journey_status: jStatus,
+      network_status: netStatus,
+      battery_pct: batteryPct,
+      message: localRecord.message,
+      recipients,
+      has_connectivity: !isOffline,
+      createdAtIso: new Date().toISOString(),
+    };
+
+    // Never call backend if definitely offline — persist locally for automatic retry
+    if (isOffline) {
+      if (authUser?.id) {
+        saveSosQueue(authUser.id, [queuedPayload, ...loadSosQueue(authUser.id).filter((q) => q.idempotency_key !== idempotencyKey)]);
+      }
+      setState((prev) => ({
+        ...prev,
+        notifications: pushNotification(
+          {
+            category: 'safety',
+            title: 'SOS Queued Locally (Offline)',
+            body: localRecord.honestNote,
+            severity: 'critical',
+            link: '/emergency-history',
+          },
+          prev,
+        ),
+      }));
+      return localRecord;
+    }
+
+    // Attempt real backend dispatch — ONLY mark Sent upon HTTP 2xx backend confirmation!
+    try {
+      const serverRec = await api.createEmergencyAlert({
+        idempotency_key: idempotencyKey,
         event_type: 'SOS',
         channel,
-        location_label: record.locationLabel,
-        location_source: record.locationSource,
-        accuracy_meters: record.accuracyMeters,
-        message: record.message,
-        recipients: record.recipients,
+        location_label: locLabel,
+        location_source: locSource,
+        accuracy_meters: accMeters,
+        lat: validLat,
+        lng: validLng,
+        journey_status: jStatus,
+        network_status: netStatus,
+        battery_pct: batteryPct,
+        message: localRecord.message,
+        recipients: [],
         has_connectivity: !isOffline,
-      }),
-      'emergency SOS alert',
-    );
-
-    return record;
+      });
+      setDbConnected(true);
+      setDbSyncError(null);
+      setState((prev) => ({
+        ...prev,
+        alerts: prev.alerts.map((a) => (a.id === localId ? serverRec : a)),
+        notifications: pushNotification(
+          {
+            category: 'safety',
+            title: serverRec.status === 'Sent' ? 'SOS Confirmed by Backend' : 'SOS Queued on Backend',
+            body: serverRec.honestNote,
+            severity: 'critical',
+            link: '/emergency-history',
+          },
+          prev,
+        ),
+      }));
+      return serverRec;
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : 'Server unreachable';
+      const failedRecord: EmergencyAlertRecord = {
+        ...localRecord,
+        status: 'Failed',
+        honestNote: `Backend did not confirm SOS (${errMsg}). Saved securely in offline queue — retry safely when connected.`,
+      };
+      if (authUser?.id) {
+        saveSosQueue(authUser.id, [
+          { ...queuedPayload, has_connectivity: true },
+          ...loadSosQueue(authUser.id).filter((q) => q.idempotency_key !== idempotencyKey),
+        ]);
+      }
+      setDbSyncError(`SOS send failed: ${errMsg}. Queued locally for retry.`);
+      setState((prev) => ({
+        ...prev,
+        alerts: prev.alerts.map((a) => (a.id === localId ? failedRecord : a)),
+        notifications: pushNotification(
+          {
+            category: 'safety',
+            title: 'SOS Delivery Failed — Queued for Retry',
+            body: failedRecord.honestNote,
+            severity: 'critical',
+            link: '/emergency-history',
+          },
+          prev,
+        ),
+      }));
+      return failedRecord;
+    }
   };
 
   const resolveSos = () => {
     const activeSos = state.alerts.find((a) => a.type === 'SOS');
-    if (activeSos) {
+    if (activeSos && !activeSos.id.startsWith('sos-')) {
+      syncWrite(api.resolveSosAlert(activeSos.id), 'SOS resolution');
+    } else if (activeSos) {
       syncWrite(api.resolveSosAlert(activeSos.id), 'SOS resolution');
     }
     setState((prev) => ({
@@ -672,30 +788,149 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }));
   };
 
-  const retryPendingAlerts = (): number => {
-    if (state.sim.isOfflineSimulated || currentSegment.quality === 'no_signal') {
+  const flushLocalSosQueue = async (): Promise<number> => {
+    if (!authUser?.id || (typeof navigator !== 'undefined' && !navigator.onLine) || state.sim.isOfflineSimulated) {
       return 0;
     }
-    let retried = 0;
-    setState((prev) => {
-      const nextAlerts = prev.alerts.map((al) => {
-        if (al.status === 'Pending' || al.status === 'Failed') {
-          retried += 1;
-          return {
-            ...al,
-            status: 'Sent' as const,
-            channel: 'Mobile Internet' as CommChannel,
-            attempts: al.attempts + 1,
-            honestNote: 'Retried over available data path (demo mode — awaiting real recipient delivery receipt).',
-          };
-        }
-        return al;
-      });
-      return { ...prev, alerts: nextAlerts };
-    });
-    syncWrite(api.retryPendingAlerts(), 'alert retry queue');
-    return retried;
+    const queue = loadSosQueue(authUser.id);
+    if (queue.length === 0) return 0;
+    const remaining: QueuedSosPayload[] = [];
+    let flushed = 0;
+    for (const item of queue) {
+      try {
+        const serverRec = await api.createEmergencyAlert({
+          idempotency_key: item.idempotency_key,
+          event_type: item.event_type,
+          channel: 'Mobile Internet',
+          location_label: item.location_label,
+          location_source: item.location_source,
+          accuracy_meters: item.accuracy_meters,
+          lat: item.lat,
+          lng: item.lng,
+          journey_status: item.journey_status,
+          network_status: 'Online (Auto-retried)',
+          battery_pct: item.battery_pct,
+          message: item.message,
+          recipients: [],
+          has_connectivity: true,
+        });
+        flushed += 1;
+        setState((prev) => ({
+          ...prev,
+          alerts: prev.alerts.map((a) =>
+            a.idempotencyKey === item.idempotency_key || a.id === item.localId ? serverRec : a,
+          ),
+        }));
+      } catch {
+        remaining.push(item);
+      }
+    }
+    saveSosQueue(authUser.id, remaining);
+    return flushed;
   };
+
+  const retrySingleAlert = async (id: string): Promise<void> => {
+    const target = state.alerts.find((a) => a.id === id);
+    if (!target) return;
+    setState((prev) => ({
+      ...prev,
+      alerts: prev.alerts.map((a) => (a.id === id ? { ...a, status: 'Sending' } : a)),
+    }));
+    // Check if this alert lives in the local unsent queue first
+    if (authUser?.id && target.idempotencyKey) {
+      const queue = loadSosQueue(authUser.id);
+      const queued = queue.find((q) => q.idempotency_key === target.idempotencyKey);
+      if (queued) {
+        try {
+          const serverRec = await api.createEmergencyAlert({
+            idempotency_key: queued.idempotency_key,
+            event_type: queued.event_type,
+            channel: 'Mobile Internet',
+            location_label: queued.location_label,
+            location_source: queued.location_source,
+            accuracy_meters: queued.accuracy_meters,
+            lat: queued.lat,
+            lng: queued.lng,
+            journey_status: queued.journey_status,
+            network_status: 'Online (Manual Retry)',
+            battery_pct: queued.battery_pct,
+            message: queued.message,
+            recipients: [],
+            has_connectivity: true,
+          });
+          saveSosQueue(authUser.id, queue.filter((q) => q.idempotency_key !== queued.idempotency_key));
+          setState((prev) => ({
+            ...prev,
+            alerts: prev.alerts.map((a) => (a.id === id ? serverRec : a)),
+          }));
+          return;
+        } catch (err: unknown) {
+          setState((prev) => ({
+            ...prev,
+            alerts: prev.alerts.map((a) =>
+              a.id === id
+                ? {
+                    ...a,
+                    status: 'Failed',
+                    attempts: a.attempts + 1,
+                    honestNote: `Retry failed (${err instanceof Error ? err.message : 'offline'}). Kept in queue.`,
+                  }
+                : a,
+            ),
+          }));
+          return;
+        }
+      }
+    }
+
+    try {
+      const updated = await api.retryEmergencyAlert(id);
+      setState((prev) => ({
+        ...prev,
+        alerts: prev.alerts.map((a) => (a.id === id ? updated : a)),
+      }));
+    } catch (err: unknown) {
+      setState((prev) => ({
+        ...prev,
+        alerts: prev.alerts.map((a) =>
+          a.id === id
+            ? {
+                ...a,
+                status: 'Failed',
+                attempts: a.attempts + 1,
+                honestNote: `Retry failed (${err instanceof Error ? err.message : 'server error'}).`,
+              }
+            : a,
+        ),
+      }));
+    }
+  };
+
+  const retryPendingAlerts = async (): Promise<number> => {
+    if ((typeof navigator !== 'undefined' && !navigator.onLine) || state.sim.isOfflineSimulated || currentSegment.quality === 'no_signal') {
+      return 0;
+    }
+    const localCount = await flushLocalSosQueue();
+    let serverCount = 0;
+    try {
+      const res = await api.retryPendingAlerts();
+      serverCount = res.retried || 0;
+      const fresh = await api.bootstrap();
+      setState((prev) => ({ ...prev, alerts: fresh.alerts }));
+    } catch {
+      // Keep failed/pending statuses truthful
+    }
+    return localCount + serverCount;
+  };
+
+  // Automatically flush queued offline SOS alerts when browser internet returns
+  useEffect(() => {
+    const onOnline = () => {
+      void flushLocalSosQueue();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [authUser?.id, state.sim.isOfflineSimulated]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const confirmManualCheckpoint = () => {
     const nowLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -989,6 +1224,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         triggerSos,
         resolveSos,
         retryPendingAlerts,
+        retrySingleAlert,
         confirmManualCheckpoint,
         sendCheckIn,
         startCheckInTimer,

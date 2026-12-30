@@ -1,15 +1,19 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  Battery,
   CheckCircle2,
   Clock,
+  ExternalLink,
   RefreshCw,
   ShieldAlert,
   Smartphone,
   Wifi,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { readBatteryPctIfSupported } from '../../utils/sosHelper';
 import { CommChannel, EmergencyAlertRecord } from '../../types';
 import { NetBuddyCard } from '../../components/NetBuddy';
 import { HonestyNotice, SectionHeader, SourceTag } from '../../components/ui/Primitives';
@@ -76,21 +80,66 @@ export const EmergencySosPage: React.FC = () => {
   const [selectedChannel, setSelectedChannel] = useState<CommChannel>('Mobile Internet');
   const [lastRecord, setLastRecord] = useState<EmergencyAlertRecord | null>(null);
   const [retryFeedback, setRetryFeedback] = useState<string | null>(null);
+  const [countdown, setCountdown] = useState<number | null>(null);
+  const [batteryPct, setBatteryPct] = useState<number | null>(null);
+  const [isSending, setIsSending] = useState(false);
+  const countdownTimerRef = useRef<number | null>(null);
 
-  const isBlackout = sim.isOfflineSimulated || currentSegment.quality === 'no_signal';
+  const browserOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+  const isBlackout = !browserOnline || sim.isOfflineSimulated || currentSegment.quality === 'no_signal';
   const pendingAlerts = alerts.filter((a) => a.status === 'Pending' || a.status === 'Failed');
 
-  const handleSos = () => {
-    const rec = triggerSos(message, selectedChannel);
-    setLastRecord(rec);
+  useEffect(() => {
+    void readBatteryPctIfSupported().then(setBatteryPct);
+    return () => {
+      if (countdownTimerRef.current !== null) window.clearInterval(countdownTimerRef.current);
+    };
+  }, []);
+
+  const dispatchSosNow = async () => {
+    setIsSending(true);
+    try {
+      const rec = await triggerSos(message, selectedChannel);
+      setLastRecord(rec);
+    } finally {
+      setIsSending(false);
+    }
   };
 
-  const handleRetry = () => {
-    const count = retryPendingAlerts();
+  // 5-second cancellation countdown before dispatching SOS (prevents accidental triggers)
+  const handleSosClick = () => {
+    if (isSending) return;
+    if (countdown !== null) return;
+    setCountdown(5);
+    countdownTimerRef.current = window.setInterval(() => {
+      setCountdown((prev) => {
+        if (prev === null || prev <= 1) {
+          if (countdownTimerRef.current !== null) {
+            window.clearInterval(countdownTimerRef.current);
+            countdownTimerRef.current = null;
+          }
+          void dispatchSosNow();
+          return null;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+  };
+
+  const handleCancelCountdown = () => {
+    if (countdownTimerRef.current !== null) {
+      window.clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+    setCountdown(null);
+  };
+
+  const handleRetry = async () => {
+    const count = await retryPendingAlerts();
     setRetryFeedback(
       count > 0
-        ? `Retried ${count} queued alert(s) over available demo data path.`
-        : 'Still no communication path available — alerts remain safely queued locally.',
+        ? `Retried ${count} queued alert(s) over internet notification path (NOT SMS).`
+        : 'Still offline or no queued alerts ready — alerts remain safely queued locally.',
     );
   };
 
@@ -142,17 +191,53 @@ export const EmergencySosPage: React.FC = () => {
           <div className="my-6 flex flex-col items-center text-center">
             <button
               type="button"
-              onClick={handleSos}
-              className="sos-pulse flex h-40 w-40 flex-col items-center justify-center rounded-full border-[6px] border-white bg-gradient-to-b from-coral to-coral-deep text-white shadow-sos transition active:scale-95"
+              onClick={handleSosClick}
+              disabled={isSending}
+              className="sos-pulse flex h-40 w-40 flex-col items-center justify-center rounded-full border-[6px] border-white bg-gradient-to-b from-coral to-coral-deep text-white shadow-sos transition active:scale-95 disabled:opacity-75"
             >
-              <ShieldAlert className="h-12 w-12" />
-              <span className="mt-1 font-display text-2xl font-bold tracking-wide">SOS</span>
-              <span className="text-[10px] font-semibold uppercase tracking-widest opacity-90">Tap to Alert</span>
+              {countdown !== null ? (
+                <>
+                  <span className="font-display text-5xl font-bold tabular-nums">{countdown}</span>
+                  <span className="mt-1 text-[10px] font-semibold uppercase tracking-widest opacity-90">
+                    Sending SOS…
+                  </span>
+                </>
+              ) : (
+                <>
+                  <ShieldAlert className="h-12 w-12" />
+                  <span className="mt-1 font-display text-2xl font-bold tracking-wide">
+                    {isSending ? 'SENDING' : 'SOS'}
+                  </span>
+                  <span className="text-[10px] font-semibold uppercase tracking-widest opacity-90">
+                    {isSending ? 'Please Wait' : '5s Countdown'}
+                  </span>
+                </>
+              )}
             </button>
+            {countdown !== null && (
+              <button
+                type="button"
+                onClick={handleCancelCountdown}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-full border-2 border-ink/20 bg-white px-5 py-2 text-xs font-bold text-ink shadow-sm transition hover:bg-sage-50"
+              >
+                <X className="h-4 w-4 text-coral-deep" /> Cancel SOS ({countdown}s)
+              </button>
+            )}
             <p className="mt-4 max-w-sm text-xs text-ink-soft">
-              Includes approximate area (<strong className="text-ink">{locationEstimate.label}</strong>), timestamp,
-              emergency status, and blood group ({profile.bloodGroup}).
+              Includes <strong className="text-ink">{profile.name}</strong>, timestamp, live GPS (if permitted) or
+              last known area (<strong className="text-ink">{locationEstimate.label}</strong>), Google Maps link when
+              available, and network status.
             </p>
+            <div className="mt-2 flex flex-wrap items-center justify-center gap-2 text-[10px] font-semibold text-ink-muted">
+              <span className="inline-flex items-center gap-1 rounded-full bg-white/85 px-2.5 py-1">
+                {browserOnline && !sim.isOfflineSimulated ? <Wifi className="h-3 w-3 text-teal-muted" /> : <WifiOff className="h-3 w-3 text-coral" />}
+                {browserOnline && !sim.isOfflineSimulated ? 'Internet Online' : 'Offline / Blackout'}
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-full bg-white/85 px-2.5 py-1">
+                <Battery className="h-3 w-3 text-teal-muted" />
+                Battery: {batteryPct != null ? `${batteryPct}%` : 'Unavailable'}
+              </span>
+            </div>
           </div>
 
           <div className="space-y-3">
@@ -202,13 +287,27 @@ export const EmergencySosPage: React.FC = () => {
                   className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
                     lastRecord.status === 'Pending'
                       ? 'bg-amber-100 text-amber-900'
-                      : 'bg-teal-muted/15 text-teal-deep'
+                      : lastRecord.status === 'Failed'
+                        ? 'bg-coral-soft text-coral-deep'
+                        : lastRecord.status === 'Sending'
+                          ? 'bg-sky-50 text-sky-800'
+                          : 'bg-teal-muted/15 text-teal-deep'
                   }`}
                 >
                   {lastRecord.status} · {lastRecord.channel}
                 </span>
               </div>
               <p className="mt-1.5 text-[11px] text-ink-soft">{lastRecord.honestNote}</p>
+              {lastRecord.mapsUrl && (
+                <a
+                  href={lastRecord.mapsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-2 inline-flex items-center gap-1 text-[11px] font-bold text-teal-deep hover:underline"
+                >
+                  <ExternalLink className="h-3 w-3" /> Open Shared Location in Google Maps
+                </a>
+              )}
             </div>
           )}
         </div>

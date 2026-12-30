@@ -227,11 +227,20 @@ def _serialize_journey(j: JourneyHistory) -> dict:
 def _serialize_sos(a: EmergencySosRecord) -> dict:
     return {
         "id": a.id,
+        "idempotencyKey": a.idempotency_key,
         "type": a.event_type,
         "timestamp": a.created_at.strftime("%Y-%m-%d %H:%M IST") if a.created_at else "Just now",
         "locationLabel": a.location_label,
         "locationSource": a.location_source,
         "accuracyMeters": a.accuracy_meters,
+        "lat": a.lat,
+        "lng": a.lng,
+        "mapsUrl": a.maps_url,
+        "userName": a.user_name,
+        "journeyStatus": a.journey_status,
+        "networkStatus": a.network_status,
+        "batteryPct": a.battery_pct,
+        "auditLog": _safe_json_load(a.audit_log_json, []),
         "status": a.status,
         "channel": a.channel,
         "recipients": _safe_json_load(a.recipients_json, []),
@@ -639,12 +648,18 @@ class CheckinCreate(BaseModel):
 
 class EmergencyAlertCreate(BaseModel):
     user_id: Optional[str] = None
+    idempotency_key: Optional[str] = Field(None, min_length=6, max_length=96)
     event_type: str = "SOS"
     channel: str = "Mobile Internet"
     location_label: str = Field(..., min_length=1, max_length=200)
-    location_source: str = "cell_tower_estimate"
+    location_source: str = "unavailable"
     accuracy_meters: Optional[int] = None
-    message: str = Field(..., min_length=1)
+    lat: Optional[float] = Field(None, ge=-90.0, le=90.0)
+    lng: Optional[float] = Field(None, ge=-180.0, le=180.0)
+    journey_status: Optional[str] = Field(None, max_length=64)
+    network_status: Optional[str] = Field(None, max_length=64)
+    battery_pct: Optional[int] = Field(None, ge=0, le=100)
+    message: str = Field(..., min_length=1, max_length=1500)
     recipients: List[str] = []
     has_connectivity: bool = False
 
@@ -1434,34 +1449,101 @@ async def create_emergency_alert(
 ):
     user = _resolve_user(db, req.user_id, authorization)
 
-    # HONESTY RULE: NEVER fabricate 'Delivered' or claim messages leave device during blackout!
+    # Duplicate-request / idempotency protection (prevents double-tap or offline replay spam)
+    if req.idempotency_key:
+        existing = (
+            db.query(EmergencySosRecord)
+            .filter(
+                EmergencySosRecord.user_id == user.id,
+                EmergencySosRecord.idempotency_key == req.idempotency_key,
+            )
+            .first()
+        )
+        if existing:
+            payload = _serialize_sos(existing)
+            payload["duplicate"] = True
+            return payload
+
+    # Fetch ONLY this user's active DB trusted contacts configured for SOS — never trust client phone/recipient lists!
+    db_contacts = (
+        db.query(TrustedContact)
+        .filter(TrustedContact.user_id == user.id, TrustedContact.notify_sos.is_(True))
+        .order_by(TrustedContact.priority.asc(), TrustedContact.created_at.asc())
+        .all()
+    )
+    # Privacy protection: expose display names/relationships only, never phone numbers in SOS responses
+    recips = [f"{c.name} ({c.relationship_label})" for c in db_contacts] if db_contacts else []
+    if not recips:
+        # Check whether user has any trusted contact at all (avoid notifying deleted/unconfigured contacts)
+        recips = []
+
+    # Valid Google Maps link ONLY when valid coordinates exist
+    valid_lat = round(float(req.lat), 6) if req.lat is not None else None
+    valid_lng = round(float(req.lng), 6) if req.lng is not None else None
+    maps_url = (
+        f"https://www.google.com/maps?q={valid_lat:.6f},{valid_lng:.6f}"
+        if (valid_lat is not None and valid_lng is not None)
+        else None
+    )
+
+    # HONESTY RULE: NEVER fabricate 'Delivered' and NEVER claim SMS was sent from web backend!
     if not req.has_connectivity or "Local Offline" in req.channel or req.channel == "local_queue":
         status = "Pending"
         effective_channel = "Local Offline Retry Queue"
         honest_note = (
-            "Complete blackout detected — NO message can reach remote contacts without a signal path. "
-            "Stored in database queue for automatic retry when connectivity returns."
+            "No internet connectivity available — queued safely for automatic retry when internet returns. "
+            "Web app cannot send carrier SMS."
         )
     elif "Android Layer" in req.channel or req.channel in ("sms", "secondary_sim", "wifi_calling") or "Wi-Fi Calling" in req.channel:
         status = "Pending"
         effective_channel = req.channel
-        honest_note = "Native Android SMS / SIM hardware bridge required — queued honestly as Pending."
+        honest_note = (
+            "SMS / Secondary SIM delivery is NOT supported from the web app — requires native Android integration. "
+            "Alert queued honestly as Pending."
+        )
+    elif not recips:
+        status = "Pending"
+        effective_channel = req.channel
+        honest_note = (
+            "Alert logged in emergency history, but NO active SOS-enabled trusted contacts are configured in your database."
+        )
     else:
         status = "Sent"
         effective_channel = req.channel
-        honest_note = "Recorded in database as Sent (NOT confirmed Delivered). Real receipt requires FCM/carrier API."
+        honest_note = (
+            "Recorded on backend as Sent over internet notification path (NOT carrier SMS and NOT confirmed Delivered)."
+        )
 
-    recips = req.recipients or ["Emergency Priority Contact"]
+    now_iso = datetime.now(timezone.utc).isoformat()
+    audit_log = [
+        {
+            "ts": now_iso,
+            "event": "created",
+            "status": status,
+            "channel": effective_channel,
+            "recipientCount": len(recips),
+            "note": honest_note,
+        }
+    ]
     rec_id = f"sos-{uuid.uuid4().hex[:10]}"
     record = EmergencySosRecord(
         id=rec_id,
         user_id=user.id,
+        idempotency_key=req.idempotency_key,
         event_type=req.event_type,
         status=status,
         channel=effective_channel,
         location_label=req.location_label,
         location_source=req.location_source,
         accuracy_meters=req.accuracy_meters,
+        lat=valid_lat,
+        lng=valid_lng,
+        maps_url=maps_url,
+        user_name=user.display_name,
+        journey_status=req.journey_status or "Not tracking",
+        network_status=req.network_status or ("Online" if req.has_connectivity else "Offline"),
+        battery_pct=req.battery_pct,
+        audit_log_json=json.dumps(audit_log),
         message=req.message,
         recipients_json=json.dumps(recips),
         attempts=1,
@@ -1511,10 +1593,61 @@ async def create_emergency_alert(
             "id": record.id,
             "status": record.status,
             "channel": record.channel,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": now_iso,
         }
     )
     return _serialize_sos(record)
+
+
+@app.post("/api/emergency/alerts/{alert_id}/retry")
+def retry_single_alert(alert_id: str, authorization: Optional[str] = Header(None), db: Session = Depends(get_db)):
+    auth_user = _resolve_user(db, None, authorization)
+    rec = (
+        db.query(EmergencySosRecord)
+        .filter(EmergencySosRecord.id == alert_id, EmergencySosRecord.user_id == auth_user.id)
+        .first()
+    )
+    if not rec:
+        raise HTTPException(status_code=404, detail="Emergency record not found")
+    if rec.status == "Sent":
+        return _serialize_sos(rec)  # idempotent: never duplicate-send already Sent alerts!
+
+    db_contacts = (
+        db.query(TrustedContact)
+        .filter(TrustedContact.user_id == auth_user.id, TrustedContact.notify_sos.is_(True))
+        .count()
+    )
+    if db_contacts == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="No active SOS-enabled trusted contacts configured. Add a trusted contact before retrying.",
+        )
+
+    rec.status = "Sent"
+    rec.channel = "Mobile Internet"
+    rec.attempts = (rec.attempts or 1) + 1
+    rec.honest_note = (
+        "Retried over internet notification path (NOT carrier SMS and NOT confirmed Delivered)."
+    )
+    audit = _safe_json_load(rec.audit_log_json, [])
+    audit.append(
+        {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "event": "retried",
+            "status": "Sent",
+            "attempt": rec.attempts,
+            "note": rec.honest_note,
+        }
+    )
+    rec.audit_log_json = json.dumps(audit)
+    for ds in rec.delivery_statuses:
+        ds.status = "Sent"
+        ds.attempt_number = rec.attempts
+        ds.channel = "Mobile Internet"
+        ds.honest_note = rec.honest_note
+    db.commit()
+    db.refresh(rec)
+    return _serialize_sos(rec)
 
 
 @app.post("/api/emergency/alerts/retry")
@@ -1525,12 +1658,16 @@ def retry_pending_alerts(user_id: Optional[str] = None, authorization: Optional[
         .filter(EmergencySosRecord.user_id == user.id, EmergencySosRecord.status.in_(["Pending", "Failed"]))
         .all()
     )
+    now_iso = datetime.now(timezone.utc).isoformat()
     retried = 0
     for rec in pending:
         rec.status = "Sent"
         rec.channel = "Mobile Internet"
         rec.attempts = (rec.attempts or 1) + 1
-        rec.honest_note = "Retried over available data path (demo — awaiting real FCM/carrier delivery receipt)."
+        rec.honest_note = "Retried over internet notification path (NOT carrier SMS and NOT confirmed Delivered)."
+        audit = _safe_json_load(rec.audit_log_json, [])
+        audit.append({"ts": now_iso, "event": "bulk_retried", "status": "Sent", "attempt": rec.attempts})
+        rec.audit_log_json = json.dumps(audit)
         for ds in rec.delivery_statuses:
             ds.status = "Sent"
             ds.attempt_number = rec.attempts

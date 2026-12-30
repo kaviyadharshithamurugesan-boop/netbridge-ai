@@ -1,6 +1,6 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { Activity, RefreshCw, ShieldAlert } from 'lucide-react';
+import { Activity, ExternalLink, RefreshCw, ShieldAlert } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { HonestyNotice, SectionHeader } from '../../components/ui/Primitives';
 
@@ -13,7 +13,7 @@ const STATUS_STYLE: Record<string, string> = {
 };
 
 export const EmergencyHistoryPage: React.FC = () => {
-  const { alerts, retryPendingAlerts } = useApp();
+  const { alerts, retryPendingAlerts, retrySingleAlert } = useApp();
   const pending = alerts.filter((a) => a.status === 'Pending' || a.status === 'Failed').length;
 
   return (
@@ -27,7 +27,7 @@ export const EmergencyHistoryPage: React.FC = () => {
         <div className="flex gap-2">
           <button
             type="button"
-            onClick={() => retryPendingAlerts()}
+            onClick={() => void retryPendingAlerts()}
             className="inline-flex items-center gap-1.5 rounded-full border border-sage-400/30 bg-white px-4 py-2 text-xs font-bold text-teal-deep hover:bg-sage-50"
           >
             <RefreshCw className="h-3.5 w-3.5" />
@@ -86,7 +86,37 @@ export const EmergencyHistoryPage: React.FC = () => {
               {al.accuracyMeters && (
                 <span className="rounded-lg bg-sage-50 px-2.5 py-1">±{al.accuracyMeters} m</span>
               )}
-              <span className="rounded-lg bg-beige px-2.5 py-1">To: {al.recipients.join(', ')}</span>
+              {al.networkStatus && (
+                <span className="rounded-lg bg-sage-50 px-2.5 py-1">Net: {al.networkStatus}</span>
+              )}
+              <span className="rounded-lg bg-sage-50 px-2.5 py-1">
+                Battery: {al.batteryPct != null ? `${al.batteryPct}%` : 'Unavailable'}
+              </span>
+              {al.journeyStatus && (
+                <span className="rounded-lg bg-sage-50 px-2.5 py-1">{al.journeyStatus}</span>
+              )}
+              <span className="rounded-lg bg-beige px-2.5 py-1">
+                To: {al.recipients.length ? al.recipients.join(', ') : 'No active SOS contacts'}
+              </span>
+              {al.mapsUrl && (
+                <a
+                  href={al.mapsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#E2F0EF] px-2.5 py-1 font-semibold text-teal-deep hover:underline"
+                >
+                  <ExternalLink className="h-3 w-3" /> Google Maps
+                </a>
+              )}
+              {(al.status === 'Pending' || al.status === 'Failed') && (
+                <button
+                  type="button"
+                  onClick={() => void retrySingleAlert(al.id)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-teal-muted/35 bg-white px-2.5 py-1 font-bold text-teal-deep hover:bg-sage-50"
+                >
+                  <RefreshCw className="h-3 w-3" /> Retry Now
+                </button>
+              )}
             </div>
             <p className="mt-2 text-[11px] italic text-ink-muted">{al.honestNote}</p>
           </div>

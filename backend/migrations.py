@@ -17,6 +17,7 @@ MIGRATIONS: list[tuple[str, str]] = [
     ("002_extended_schema_columns", "Add new profile, consent, route, contact and community columns to existing tables"),
     ("003_full_domain_tables", "Create all 20+ NetBridge AI tables with foreign keys, relationships and indexes"),
     ("004_signal_telemetry_metadata", "Add metric_type, measurement_quality, RSRQ/SINR, dual-SIM and device metadata columns to drive_test_measurements"),
+    ("005_sos_safety_metadata", "Add idempotency_key, coordinates, maps_url, journey/network/battery status and audit_log_json to emergency_sos_records"),
 ]
 
 
@@ -98,6 +99,21 @@ def run_migrations() -> dict:
             ("service_state", "VARCHAR(32)"),
             ("is_registered", bool_null),
             ("is_serving_cell", bool_null),
+        ],
+    )
+    # Additive, non-destructive SOS safety, deduplication & audit columns
+    added_columns += _add_missing_columns(
+        "emergency_sos_records",
+        [
+            ("idempotency_key", "VARCHAR(96)"),
+            ("lat", "FLOAT"),
+            ("lng", "FLOAT"),
+            ("maps_url", "TEXT"),
+            ("user_name", "VARCHAR(120)"),
+            ("journey_status", "VARCHAR(64)"),
+            ("network_status", "VARCHAR(64)"),
+            ("battery_pct", "INTEGER"),
+            ("audit_log_json", "TEXT"),
         ],
     )
 
